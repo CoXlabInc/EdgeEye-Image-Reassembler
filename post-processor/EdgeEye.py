@@ -56,8 +56,10 @@ class ImageReassembler:
         self.FLAG_FIRST_FRAG = 0x01
         self.FLAG_LAST_FRAG  = 0x02
         self.FLAG_SYSV       = 0x04
+        self.FLAG_EXT_TRIGGERED = 0x08
         self.FLAG_MULTI_UP   = 0x10
         self.FLAG_OBJDET     = 0x20
+        self.FLAG_ORIENTATION = 0x40
 
         self.REASSEMBLY_TTL = 86400    # seconds an unfinished image's state and buffer are kept after its last fragment;
                                        # the camera may retry a stalled image until its next photo, up to ~18 h later
@@ -300,7 +302,14 @@ class ImageReassembler:
         if is_video and flags & self.FLAG_OBJDET:
             print(f"[{dev_eui}] Object detection is not supported on video uplinks")
             return
-        if flags & self.FLAG_SYSV and len(raw) < 11:
+        first_frag = bool(flags & self.FLAG_FIRST_FRAG)
+        last_frag = bool(flags & self.FLAG_LAST_FRAG)
+        if flags & self.FLAG_ORIENTATION and (is_video or not first_frag):
+            print(f"[{dev_eui}] Orientation is only supported on the first image fragment")
+            return
+        header_size = 9 + (2 if flags & self.FLAG_SYSV else 0) + (6 if flags & self.FLAG_ORIENTATION else 0)
+        if len(raw) < header_size:
+            print(f"[{dev_eui}] Truncated fragment header: expected {header_size} bytes, got {len(raw)}")
             return
         epoch = int.from_bytes(raw[1:6], 'little')
         offset = int.from_bytes(raw[6:9], 'little')
@@ -311,8 +320,19 @@ class ImageReassembler:
             sysv = int.from_bytes(raw[i:i+2], 'little') / 1000.0
             i += 2
         
-        first_frag = bool(flags & self.FLAG_FIRST_FRAG)
-        last_frag = bool(flags & self.FLAG_LAST_FRAG)
+        orientation = None
+        if flags & self.FLAG_ORIENTATION:
+            roll = int.from_bytes(raw[i:i+2], 'little', signed=True)
+            pitch = int.from_bytes(raw[i+2:i+4], 'little', signed=True)
+            heading = int.from_bytes(raw[i+4:i+6], 'little')
+            i += 6
+            if -18000 <= roll <= 18000 and -9000 <= pitch <= 9000 and (heading < 36000 or heading == 0xFFFF):
+                orientation = {'roll': roll / 100.0, 'pitch': pitch / 100.0,
+                               'heading': None if heading == 0xFFFF else heading / 100.0}
+            else:
+                # Consume the extension even when values are invalid: these six
+                # bytes must never become JPEG bytes or detection objects.
+                print(f"[{dev_eui}] Invalid orientation values: roll={roll}, pitch={pitch}, heading={heading}")
         frag_data = raw[i:]
         unset_clock = epoch < self.UNSET_CLOCK_BEFORE
 
@@ -383,7 +403,8 @@ class ImageReassembler:
                       f"image dated by its arrival" + (", ID reused by a new photo" if reused_id else ""))
             await r.set(active_epoch_key, epoch, ex=86400)
             await r.set(started_key, time.time(), ex=86400)  # transfer time is measured from here
-            await r.delete(f"ImageToRtsp:{dev_eui}:det")
+            await r.delete(f"ImageToRtsp:{dev_eui}:det", f"ImageToRtsp:{dev_eui}:orientation",
+                           f"ImageToRtsp:{dev_eui}:ext_triggered")
 
         # The image's time is the device's, or with an unset device clock the arrival of the
         # image's first data here (the photo was taken seconds before).
@@ -396,6 +417,23 @@ class ImageReassembler:
         num_sessions = msg.get('num_sessions', 0)
         if self.sessions is not None and num_sessions > 0 and first_frag and not last_frag and not from_session:
             await self._start_sessions(r, prefix, dev_eui, app_id, epoch, num_sessions)
+
+        existing = await r.get(state_key)
+        state = json.loads(existing) if existing else {'received': 0, 'total_size': None, 'meta': []}
+        state.setdefault('meta', [])
+        if first_frag or state['total_size'] is not None:
+            # The first accepted flag belongs to this capture. Retries and
+            # later fragments cannot change it, and 0x08 adds no header bytes.
+            state.setdefault('ext_triggered', bool(flags & self.FLAG_EXT_TRIGGERED))
+            await r.set(f"ImageToRtsp:{dev_eui}:ext_triggered", int(state['ext_triggered']), ex=86400)
+        if sysv is not None:
+            state['system_voltage'] = sysv
+        if first_frag:
+            state['total_size'] = offset
+            if orientation is not None:
+                # Keep the first accepted measurement for this photo across retries.
+                state.setdefault('orientation', orientation)
+                await r.set(f"ImageToRtsp:{dev_eui}:orientation", json.dumps(state['orientation']), ex=86400)
 
         # Detection fragment: handled only after the completed/active checks above so
         # that a stale detection fragment cannot clobber the current image.
@@ -414,16 +452,7 @@ class ImageReassembler:
                         'class': o[8],
                         'score': int.from_bytes(o[9:11], 'little') / 65535.0,
                     })
-            if first_frag:
-                state = {'received': 0, 'total_size': offset, 'meta': []}
-            else:
-                existing = await r.get(state_key)
-                state = json.loads(existing) if existing else {'received': 0, 'total_size': None, 'meta': []}
-                if 'meta' not in state:
-                    state['meta'] = []
             state['det'] = det
-            if sysv is not None:
-                state['system_voltage'] = sysv
             state['meta'].append({'fCnt': msg['f_cnt'], 'ts': datetime.now(timezone.utc).isoformat()})
             await r.set(state_key, json.dumps(state), ex=self.REASSEMBLY_TTL)
             await r.set(f"ImageToRtsp:{dev_eui}:det", json.dumps(det), ex=86400)
@@ -434,12 +463,6 @@ class ImageReassembler:
             return
 
         # Removed: if len(frag_data) == 0 and not first_frag: return
-        
-        state = await r.get(state_key)
-        state = json.loads(state) if state else {'received': 0, 'total_size': None, 'meta': []}
-        if 'meta' not in state: state['meta'] = []
-        
-        if sysv is not None: state['system_voltage'] = sysv
         
         if first_frag:
             state['total_size'] = offset
@@ -674,10 +697,15 @@ class ImageReassembler:
                     await self.sessions.release(r, dev_eui)
                 await r.set(f"{rtsp_base}:image:last", jpeg_bytes, ex=86400)
                 await r.set(f"{rtsp_base}:sense_time:last", sense_time, ex=86400)
+                await r.set(f"{rtsp_base}:ext_triggered:last", int(state.get('ext_triggered', False)), ex=86400)
                 if 'det' in state:
                     await r.set(f"{rtsp_base}:det:last", json.dumps(state['det']), ex=86400)
                 else:
                     await r.delete(f"{rtsp_base}:det:last")
+                if 'orientation' in state:
+                    await r.set(f"{rtsp_base}:orientation:last", json.dumps(state['orientation']), ex=86400)
+                else:
+                    await r.delete(f"{rtsp_base}:orientation:last")
                 await r.set(completed_key, 1, ex=86400)
                 await self._send_downlink(app_id, dev_eui, 4, epoch.to_bytes(5, 'little'))
                 await r.delete(buffer_key)
@@ -689,6 +717,8 @@ class ImageReassembler:
                     'sense_time': sense_time,
                     'system_voltage': state.get('system_voltage'),
                     'det': state.get('det'),
+                    'orientation': state.get('orientation'),
+                    'ext_triggered': state.get('ext_triggered', False),
                     'transfer_sec': transfer_sec,
                     'image_bytes': total_size,
                     'bytes_per_sec': bytes_per_sec,
@@ -726,6 +756,7 @@ class ImageReassembler:
         meta = {
             'app_id': app_id, 'sense_time': sense_time,
             'system_voltage': state.get('system_voltage'),
+            'ext_triggered': state.get('ext_triggered', False),
             'transfer_sec': transfer_sec, 'video_bytes': total_size,
             'bytes_per_sec': bytes_per_sec,
         }

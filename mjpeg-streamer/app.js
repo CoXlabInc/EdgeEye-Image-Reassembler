@@ -206,6 +206,8 @@ async function postDetOnly(device, meta, senseTime, appId) {
 
     const dataPayload = {};
     if (meta.system_voltage) dataPayload.system_voltage = meta.system_voltage;
+    if (meta.orientation) dataPayload.orientation = meta.orientation;
+    if (typeof meta.ext_triggered === 'boolean') dataPayload.ext_triggered = meta.ext_triggered;
     if (meta.det) dataPayload.det = meta.det;
     body.data = dataPayload;
 
@@ -263,6 +265,8 @@ async function postComposite(device, meta, senseTime, includeDet, overlay) {
 
     const dataPayload = {};
     if (meta.system_voltage) dataPayload.system_voltage = meta.system_voltage;
+    if (meta.orientation) dataPayload.orientation = meta.orientation;
+    if (typeof meta.ext_triggered === 'boolean') dataPayload.ext_triggered = meta.ext_triggered;
     if (meta.transfer_sec) dataPayload.transfer_sec = meta.transfer_sec;
     if (meta.image_bytes) dataPayload.image_bytes = meta.image_bytes;
     if (meta.bytes_per_sec) dataPayload.bytes_per_sec = meta.bytes_per_sec;
@@ -288,10 +292,12 @@ async function postComposite(device, meta, senseTime, includeDet, overlay) {
 
 async function doUploadDet(device) {
     if (detUploadMode < 2) return;
-    const [detRaw, appId, senseTime] = await Promise.all([
+    const [detRaw, appId, senseTime, orientationRaw, extTriggeredRaw] = await Promise.all([
         redisClient.GET(`ImageToRtsp:${device}:det`),
         redisClient.GET(`ImageToRtsp:${device}:app_id`),
         redisClient.GET(`ImageToRtsp:${device}:sense_time`),
+        redisClient.GET(`ImageToRtsp:${device}:orientation`),
+        redisClient.GET(`ImageToRtsp:${device}:ext_triggered`),
     ]);
     if (!detRaw) return;
     const det = JSON.parse(detRaw);
@@ -299,7 +305,10 @@ async function doUploadDet(device) {
     const url = getUploadUrl(appId);
     if (!url) return;
 
-    const meta = { det, app_id: appId };
+    const meta = {
+        det, app_id: appId, orientation: orientationRaw ? JSON.parse(orientationRaw) : null,
+        ext_triggered: extTriggeredRaw === null ? undefined : extTriggeredRaw === '1',
+    };
     await postDetOnly(device, meta, senseTime || "Unknown", appId);
 }
 
@@ -401,7 +410,7 @@ async function doUploadVideo(device, epoch) {
     const url = getUploadUrl(meta.app_id);
     if (!url) return;
     const data = {};
-    for (const key of ['system_voltage', 'transfer_sec', 'video_bytes', 'bytes_per_sec']) {
+    for (const key of ['system_voltage', 'ext_triggered', 'transfer_sec', 'video_bytes', 'bytes_per_sec']) {
         if (meta[key] != null) data[key] = meta[key];
     }
     const thumbnail = await makeVideoThumbnail(device, video);
@@ -430,11 +439,12 @@ async function gatherDeviceData() {
     } while (cursor !== 0);
 
     const rows = (await Promise.all([...deviceSet].map(async (devEui) => {
-        const [senseTime, hasImage, hasLast, activeEpoch] = await Promise.all([
+        const [senseTime, hasImage, hasLast, activeEpoch, orientationRaw] = await Promise.all([
             redisClient.GET(`ImageToRtsp:${devEui}:sense_time`),
             redisClient.EXISTS(`ImageToRtsp:${devEui}:image`),
             redisClient.EXISTS(`ImageToRtsp:${devEui}:image:last`),
             redisClient.GET(`PP:EdgeEye:active_epoch:${devEui}`),
+            redisClient.GET(`ImageToRtsp:${devEui}:orientation`),
         ]);
 
         let progress = null;
@@ -447,7 +457,11 @@ async function gatherDeviceData() {
                 } catch (_) {}
             }
         }
-        return { devEui, senseTime, hasImage: !!hasImage, hasLast: !!hasLast, progress };
+        let orientation = null;
+        if (orientationRaw) {
+            try { orientation = JSON.parse(orientationRaw); } catch (_) {}
+        }
+        return { devEui, senseTime, hasImage: !!hasImage, hasLast: !!hasLast, progress, orientation };
     }))).sort((a, b) => (b.senseTime || '').localeCompare(a.senseTime || ''));
     return rows;
 }
@@ -463,7 +477,9 @@ async function handleRoot(res) {
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:20px;background:#fafafa}
 h1{color:#333;font-weight:500}
-table{border-collapse:collapse;width:100%;max-width:1000px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.1);border-radius:4px}
+.table-scroll{overflow-x:auto}
+.angle{font-variant-numeric:tabular-nums;white-space:nowrap}
+table{border-collapse:collapse;width:100%;max-width:1200px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.1);border-radius:4px}
 th,td{text-align:left;padding:10px 14px;border-bottom:1px solid #eee}
 th{background:#f5f5f5;font-weight:600;color:#555}
 tr:hover{background:#f9f9f9}
@@ -479,11 +495,11 @@ a:hover{text-decoration:underline}
 .overlay .close{position:absolute;top:16px;right:24px;color:#fff;font-size:36px;cursor:pointer;line-height:1;font-weight:bold}
 </style></head><body>
 <h1>EdgeEye Image Reassembler</h1>
-<table id="devices"><thead><tr><th>DevEUI</th><th>Last Activity</th><th>Reassembly</th><th>View</th></tr></thead><tbody>`;
+<div class="table-scroll"><table id="devices"><thead><tr><th>DevEUI</th><th>Last Activity</th><th>Reassembly</th><th>Roll</th><th>Pitch</th><th>Heading</th><th>View</th></tr></thead><tbody>`;
 
     html += buildRows(rows, esc);
 
-    html += `</tbody></table>
+    html += `</tbody></table></div>
 
 <div id="popup" class="overlay" onclick="closePopup()">
   <span class="close">&times;</span>
@@ -518,10 +534,13 @@ es.onerror=function(){var t=setTimeout(function(){es.close()},3e4)};
 // Reusable row builder — used by both SSR and SSE
 function buildRows(rows, esc) {
     if (rows.length === 0) {
-        return '<tr><td colspan="4" style="text-align:center;color:#999;padding:24px">No devices found</td></tr>';
+        return '<tr><td colspan="7" style="text-align:center;color:#999;padding:24px">No devices found</td></tr>';
     }
     let html = '';
     for (const r of rows) {
+        const angle = key => Number.isFinite(r.orientation?.[key])
+            ? r.orientation[key].toFixed(2) + '°'
+            : '<span class="muted">&mdash;</span>';
         const pct = r.progress !== null
             ? '<div class="progress-bar"><div class="progress-fill" style="width:' + r.progress + '%"></div></div> ' + r.progress + '%'
             : '<span class="muted">&mdash;</span>';
@@ -529,6 +548,9 @@ function buildRows(rows, esc) {
         html += '<tr>\n<td class="eui">' + r.devEui + '</td>\n' +
             '<td>' + ts + '</td>\n' +
             '<td>' + pct + '</td>\n' +
+            '<td class="angle">' + angle('roll') + '</td>\n' +
+            '<td class="angle">' + angle('pitch') + '</td>\n' +
+            '<td class="angle">' + angle('heading') + '</td>\n' +
             '<td><a href="#" onclick="showPopup(this.dataset.url)" data-url="/' + r.devEui + '">Live</a><a href="#" onclick="showPopup(this.dataset.url)" data-url="/' + r.devEui + '/last">Last</a></td>\n' +
             '</tr>';
     }

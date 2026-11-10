@@ -96,6 +96,7 @@ The root endpoint (`/`) displays all known devices with their status in a table.
 | DevEUI | 16-character hex device identifier |
 | Last Activity | Most recent sensor timestamp |
 | Reassembly | Progress bar showing image reassembly completion (%) |
+| Roll / Pitch / Heading | Current Snap orientation in degrees, two decimals; unavailable values show — |
 | View | Links to live stream and last completed image |
 
 **Query Parameters (device endpoints):**
@@ -133,9 +134,60 @@ If `SAVE_DIR` is set, completed images are automatically saved to disk when reas
 
 Completed MP4 files are saved unchanged as `{SAVE_DIR}/{devEui}_{timestamp}_{reassembly_id}.mp4`. Saving works independently of `UPLOAD_URL`.
 
+### External-trigger capture (FPorts 1 and 6, flag 0x08)
+
+`0x08` marks a capture initiated by an external contact (`EXT_TRIGGERED`). It
+adds no header bytes and does not change image, object-list or video offsets.
+The first accepted flag for each transfer is kept across retries; later fragments
+cannot change it. An unset bit means `false`, including for older devices.
+
+- Reassembly state and detection-only/Snap/Video upload `data` contain boolean
+  `ext_triggered`, explicitly including `false` for a normal capture.
+- `ImageToRtsp:{devEui}:ext_triggered` stores the current capture's `0`/`1` value,
+  reset on a new transfer. `:ext_triggered:last` follows the last completed Snap,
+  matching `image:last`. Video metadata stays scoped to its video ID.
+- The FPort 2 category-3 external-trigger report is separate; it remains a logged
+  retake notification and does not set the next image's metadata.
+
+### Snap orientation (FPort 1, flag 0x40)
+
+Flag `0x08` is already assigned to `EXT_TRIGGERED` (external-contact capture),
+with no extra header bytes. Orientation uses the separate flag `0x40`.
+
+The first image fragment may include six orientation bytes after the optional
+system voltage and before the object list or JPEG data: Roll (int16 LE), Pitch
+(int16 LE), Heading (uint16 LE), all in 0.01° units. Header length is
+`9 + (SYSV ? 2 : 0) + (ORIENTATION ? 6 : 0)`. Only image/detection payload bytes
+advance the respective parser; orientation bytes never advance JPEG offsets.
+
+Roll accepts −180…180°, Pitch −90…90°, Heading 0…359.99°. A wire heading of
+`0xFFFF` becomes JSON `null` (unavailable or compass not calibrated), displayed
+as — rather than zero. Old devices without flag 0x40 remain supported. Truncated
+extensions and flag 0x40 on a non-first or video fragment are rejected. Complete
+extensions with invalid angle values are consumed but their metadata is omitted,
+so they cannot corrupt image data.
+
+CSD1 core sends the orientation calculated from averaged valid acceleration and
+magnetic vectors collected during Snap preparation; the receiver stores that
+measurement unchanged. Retries retain the first accepted orientation per image.
+No calibration-complete flags, sample count or averaging duration are transmitted
+in these six bytes, so the receiver does not infer them.
+
+Redis stores degree-valued JSON (`{"roll":-36.23,"pitch":4.35,"heading":89.74}`):
+
+- `ImageToRtsp:{devEui}:orientation`: the current Snap; cleared for a new transfer.
+- `ImageToRtsp:{devEui}:orientation:last`: the last successfully completed image;
+  replaced/cleared when a new image completes, matching `image:last`.
+- `PP:EdgeEye:state:{devEui}:{id}` and image `:upload:ready` retain `orientation`
+  for that transfer. Missing metadata is not carried over from an older image.
+
+The dashboard updates Roll/Pitch/Heading via its existing SSE device list.
+The same `orientation` object is included in detection-only and completed Snap
+upload `data`, independently of detection upload mode and image overlays.
+
 ### MP4 uplink
 
-FPort 6 carries a complete MP4 file using the same 9-byte fragment header and optional 2-byte system voltage as the FPort 1 JPEG protocol. The first fragment carries the total size; subsequent fragments carry the byte offset. The size is limited to 16,777,215 bytes. FPort 4 handles missing ranges and completion acknowledgements for both formats. A device must use a unique timestamp-based reassembly ID for each transfer and send one image or video at a time. Object detection payloads are not supported on FPort 6. Flag bit `0x08` is ignored and no ambient-light bytes are consumed; legacy ALS payloads are unsupported. Videos are not displayed in the MJPEG stream.
+FPort 6 carries a complete MP4 file using the same 9-byte fragment header and optional 2-byte system voltage as the FPort 1 JPEG protocol. The first fragment carries the total size; subsequent fragments carry the byte offset. The size is limited to 16,777,215 bytes. FPort 4 handles missing ranges and completion acknowledgements for both formats. A device must use a unique timestamp-based reassembly ID for each transfer and send one image or video at a time. Object detection payloads are not supported on FPort 6. Flag bit `0x08` indicates external-contact capture (`EXT_TRIGGERED`); it adds no header bytes and is retained as boolean `ext_triggered` in reassembly/upload metadata. No ambient-light bytes are consumed; legacy ALS payloads are unsupported. Videos are not displayed in the MJPEG stream.
 
 ### Automatic Upload
 If `UPLOAD_URL` is set, the system performs a `multipart/form-data` POST request when reassembly is complete. The uploaded `snap` is a composed JPEG with timestamp overlay (and bbox overlay if available).
@@ -146,17 +198,47 @@ If `UPLOAD_URL` is set, the system performs a `multipart/form-data` POST request
 - `_timestamp`: ISO 8601 timestamp string (UTC/local).
 - `data`: JSON string containing sensor data:
     - `system_voltage`: System voltage in Volts (typically present).
+    - `ext_triggered`: Boolean; `true` for an external-contact capture, `false` otherwise.
     - `transfer_sec`: Seconds from the first fragment of the image received to reassembly completion.
     - `image_bytes`: Size of the JPEG as sent by the camera, in bytes.
     - `bytes_per_sec`: Transfer rate, `image_bytes / transfer_sec`.
     - `det`: Object detection list (optional, mode-dependent).
+    - `orientation`: Optional object with `roll`, `pitch`, `heading` in degrees; unavailable heading is `null`.
 
-MP4 uploads use the same endpoint, `deviceId`, `_timestamp`, and `data` fields, but replace `snap` with `video` (filename `video.mp4`, content type `video/mp4`). The data contains `system_voltage`, `transfer_sec`, `video_bytes`, and `bytes_per_sec` when available. Video bytes are not re-encoded or overlaid. The streamer also extracts the first frame with ffmpeg as a JPEG at the video's own resolution and sends it in the same request as `video_thumbnail` (filename `video_thumbnail.jpg`, content type `image/jpeg`), which IOTOWN shows as the video's thumbnail. If extraction fails, the video is uploaded without it. Thumbnails are not written to `SAVE_DIR`.
+MP4 uploads use the same endpoint, `deviceId`, `_timestamp`, and `data` fields, but replace `snap` with `video` (filename `video.mp4`, content type `video/mp4`). The data contains `ext_triggered` and `system_voltage`, `transfer_sec`, `video_bytes`, and `bytes_per_sec` when available. Video bytes are not re-encoded or overlaid. The streamer also extracts the first frame with ffmpeg as a JPEG at the video's own resolution and sends it in the same request as `video_thumbnail` (filename `video_thumbnail.jpg`, content type `image/jpeg`), which IOTOWN shows as the video's thumbnail. If extraction fails, the video is uploaded without it. Thumbnails are not written to `SAVE_DIR`.
 
 **`DET_UPLOAD_MODE` behavior:**
 - **1**: Detection data is included in the `data` field of a single upload with `snap`.
 - **2** (default): Detection data is uploaded first (no `snap`). When reassembly completes, `snap` (with bbox overlay) + detection data is uploaded again.
 - **3**: Detection data is uploaded first (no `snap`). When reassembly completes, `snap` without detection data is uploaded separately.
+
+## Validation
+
+Build and run regression checks inside Docker; no host npm/pip installation is needed:
+
+```sh
+docker compose build
+docker run --rm --network none \
+  --mount type=bind,source="$PWD",target=/workspace,readonly \
+  --entrypoint python3 edgeeye_reassembler \
+  -m unittest discover -s /workspace/tests -p test_orientation.py
+
+# Use a dedicated disposable Redis; never point this check at production Redis.
+docker network create --internal edgeeye-orientation-test
+docker run -d --name edgeeye-orientation-test-redis \
+  --network edgeeye-orientation-test redis:alpine
+docker run --rm --network edgeeye-orientation-test \
+  -e REDIS_URL=redis://edgeeye-orientation-test-redis \
+  --mount type=bind,source="$PWD/tests",target=/root/tests,readonly \
+  --entrypoint node edgeeye_mjpeg_streamer /root/tests/test_orientation_upload.mjs
+docker rm -f edgeeye-orientation-test-redis
+docker network rm edgeeye-orientation-test
+```
+
+Coverage includes optional voltage/orientation/detection combinations, byte offsets,
+first-fragment retries, missing/invalid metadata, legacy images, unchanged video,
+external-trigger flags on Snap/detection/video and across retakes/retries,
+and actual dashboard/SSE/HTTP uploads with zero/null angles and true/false flags.
 
 ## License
 

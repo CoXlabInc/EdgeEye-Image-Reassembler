@@ -27,6 +27,8 @@ Required `.env` keys: `MQTT_URL`, `REDIS_URL`, `DEVICE_PROFILE_ID`
 | `ImageToRtsp:{devEui}:sense_time` | Sensor timestamp |
 | `ImageToRtsp:{devEui}:det` | Latest detection data (set by Python on OBJDET) |
 | `ImageToRtsp:{devEui}:det:last` | Detection data for last completed image |
+| `ImageToRtsp:{devEui}:orientation` / `:orientation:last` | Current / last completed Snap orientation JSON in degrees; heading may be null |
+| `ImageToRtsp:{devEui}:ext_triggered` / `:ext_triggered:last` | Current capture / last completed Snap external-trigger flag, string 0/1 |
 | `ImageToRtsp:{devEui}:upload:ready` | Upload trigger metadata (set by Python, consumed by Node.js via GETDEL) |
 | `ImageToRtsp:{devEui}:video:{id}` | Completed MP4 bytes; its `:upload:ready` key holds upload metadata |
 | `EdgeEye:updated:{devEui}` | Pub/Sub channel (reassembly done notification) |
@@ -41,18 +43,27 @@ Required `.env` keys: `MQTT_URL`, `REDIS_URL`, `DEVICE_PROFILE_ID`
 
 ### Uplink — Image Fragment (FPORT 1)
 
-Header (9 or 11 bytes), immediately followed by JPEG data:
+Header (9/11 bytes, plus 6 when ORIENTATION is present), followed by object detection or JPEG data:
 
 | Offset | Size | Field | Description |
 |---|---|---|---|---|
-| 0 | 1 | **Flags** | Bitmask: `0x01`=first frag, `0x02`=last frag, `0x04`=sysv present, `0x10`=multi-uplink active, `0x20`=object detection payload |
+| 0 | 1 | **Flags** | Bitmask: `0x01`=first frag, `0x02`=last frag, `0x04`=sysv present, `0x08`=externally triggered, `0x10`=multi-uplink active, `0x20`=object detection payload, `0x40`=orientation |
 | 1–5 | 5 | **Reassembly ID** | `tv_sec & 0xFFFFFFFFFF` (LE) |
 | 6–8 | 3 | **Offset / Size** | First frag = total size; subsequent = data offset (LE) |
 | 9–10 | 2 | **System Voltage** | mV (LE). Only if FLAG_SYSV (0x04) |
+| after optional voltage | 6 | **Orientation** | First FPort 1 only: Roll/Pitch int16 LE, Heading uint16 LE, 0.01°; heading 0xFFFF = null |
+
+Orientation is consumed before detections/JPEG and never advances JPEG offsets.
+Stored/uploaded JSON uses degrees under `orientation`; core-provided Snap averages
+are not averaged again. Preserve the first accepted orientation on retries, clear
+current metadata for new transfers, and update `orientation:last` with `image:last`.
+The dashboard shows Roll/Pitch/Heading (— when unavailable). Uploads include these
+fields in both DET-only and Snap data regardless of detection mode. FPort 6 does
+not carry orientation. See README for Docker regression checks.
 
 Frame type: first and last fragments use **CONFIRMED**; middle fragments use **UNCONFIRMED**.
 
-Bit `0x08` is ignored; no ambient-light bytes are parsed. Legacy ALS payloads are unsupported.
+Bit `0x08` is `EXT_TRIGGERED`: the capture was initiated by an external contact. It adds no header bytes. Parse it on both FPort 1 and FPort 6 and preserve the first accepted flag per capture across retries. State and DET/Snap/Video upload metadata expose boolean `ext_triggered` (including false for an unset bit); Redis current/last keys store 0/1. Reset the current value for each new transfer and update `:last` with `image:last`. It is already allocated and must not be reused for orientation. No ambient-light bytes are parsed; legacy ALS payloads are unsupported.
 
 ### Uplink — MP4 Fragment (FPORT 6)
 
