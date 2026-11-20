@@ -299,9 +299,6 @@ class ImageReassembler:
 
         flags = raw[0]
         is_video = msg['f_port'] == 6
-        if is_video and flags & self.FLAG_OBJDET:
-            print(f"[{dev_eui}] Object detection is not supported on video uplinks")
-            return
         first_frag = bool(flags & self.FLAG_FIRST_FRAG)
         last_frag = bool(flags & self.FLAG_LAST_FRAG)
         if flags & self.FLAG_ORIENTATION and (is_video or not first_frag):
@@ -334,6 +331,9 @@ class ImageReassembler:
                 # bytes must never become JPEG bytes or detection objects.
                 print(f"[{dev_eui}] Invalid orientation values: roll={roll}, pitch={pitch}, heading={heading}")
         frag_data = raw[i:]
+        if flags & self.FLAG_OBJDET and (not first_frag or not frag_data or len(frag_data) % 11):
+            print(f"[{dev_eui}] Invalid detection fragment: expected whole 11-byte objects in a first fragment")
+            return
         unset_clock = epoch < self.UNSET_CLOCK_BEFORE
 
         prefix = f"PP:EdgeEye"
@@ -757,6 +757,7 @@ class ImageReassembler:
             'app_id': app_id, 'sense_time': sense_time,
             'system_voltage': state.get('system_voltage'),
             'ext_triggered': state.get('ext_triggered', False),
+            'det': state.get('det'),
             'transfer_sec': transfer_sec, 'video_bytes': total_size,
             'bytes_per_sec': bytes_per_sec,
         }
@@ -776,19 +777,13 @@ if __name__ == '__main__':
     parser.add_argument("--mqtt_user", help="MQTT username", required=False, default=None)
     parser.add_argument("--mqtt_pass", help="MQTT password", required=False, default=None)
     parser.add_argument("--redis_url", help="Redis URL for context storage", required=True)
-    parser.add_argument("--device_profile_id", default="",
-                        help="Filter by Device Profile ID (a single profile; see --device_profiles)")
-    parser.add_argument("--device_profiles", default="",
-                        help="Device profiles to serve and their virtual sessions per image, e.g. "
-                             "'PROFILE_A:0,PROFILE_B:2' (0 = single session). Overrides "
-                             "--device_profile_id, --multi_session and --num_sessions")
-    parser.add_argument("--multi_session", type=int, default=0,
-                        help="1 enables multi-session uplink: virtual sessions decoded from gateway traffic")
+    parser.add_argument("--device_profiles", required=True,
+                        help="Device profiles and virtual sessions per image, e.g. "
+                             "'PROFILE_A:0,PROFILE_B:2' (0 = single session, up to 2)")
     parser.add_argument("--gateway_topic_prefix", default="kr920",
                         help="Gateway bridge MQTT topic prefix(es), comma-separated, e.g. kr920")
     parser.add_argument("--session_devaddr_prefix", default="fe000000/7",
                         help="DevAddr prefix for virtual sessions, outside the network's NetID range")
-    parser.add_argument("--num_sessions", type=int, default=2, help="Virtual sessions per camera (max 2)")
     args = parser.parse_args()
 
     mqtt_info = {
@@ -800,20 +795,12 @@ if __name__ == '__main__':
     print(f"EdgeEye Reassembler starting...")
     print(f"MQTT Broker: {mqtt_info['url']}")
 
-    if args.device_profiles.strip():
-        try:
-            profile_sessions = parse_device_profiles(args.device_profiles, SessionManager.MAX_SESSIONS)
-        except ValueError as e:
-            print(f"Device profile configuration error: {e}")
-            sys.exit(2)
-    elif args.device_profile_id.strip():
-        sessions = max(1, min(args.num_sessions, SessionManager.MAX_SESSIONS)) if args.multi_session else 0
-        profile_sessions = {args.device_profile_id.strip(): sessions}
-    else:
-        profile_sessions = {}
-    if not profile_sessions:
-        print("Device profile configuration error: set --device_profiles or --device_profile_id")
-        sys.exit(2)
+    try:
+        profile_sessions = parse_device_profiles(args.device_profiles, SessionManager.MAX_SESSIONS)
+        if not profile_sessions:
+            raise ValueError("set --device_profiles, e.g. PROFILE_ID:0")
+    except ValueError as e:
+        parser.error(f"Device profile configuration error: {e}")
     for profile_id, sessions in profile_sessions.items():
         print(f"Serving device profile {profile_id}: "
               + (f"{sessions} virtual sessions per image" if sessions else "single session"))

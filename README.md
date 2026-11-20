@@ -50,15 +50,17 @@ the current transfer's sessions. Invalid reports do not release sessions.
    - `MQTT_URL`: Chirpstack MQTT broker URL.
    - `MQTT_USER`: (Optional) MQTT username for authentication.
    - `MQTT_PASS`: (Optional) MQTT password for authentication.
-   - `DEVICE_PROFILE_ID`: EdgeEye device profile UUID from Chirpstack (Required unless `DEVICE_PROFILES` is set).
-     - **Note**: This bridge uses the Device Profile ID to identify EdgeEye packets. It is **highly recommended** to create and use a dedicated Device Profile for EdgeEye devices to avoid processing unrelated traffic.
-   - `DEVICE_PROFILES`: (Optional) Serve several device profiles from one reassembler, each with its own number of virtual sessions per image: `PROFILE_ID_A:0,PROFILE_ID_B:2` (`0` = single session, up to `2`). When set, it replaces `DEVICE_PROFILE_ID`, `MULTI_SESSION` and `NUM_SESSIONS`; the other multi-session settings below still apply.
+     Docker Compose forwards both MQTT credentials to the reassembler. Set them when the broker requires authentication.
+   - `DEVICE_PROFILES`: Required. Comma-separated ChirpStack Device Profile IDs and extra session counts, e.g. `PROFILE_ID:0` for one single-session profile or `PROFILE_A:0,PROFILE_B:2` for multiple profiles. `0` uses a single session; `1` or `2` adds virtual sessions. Use dedicated EdgeEye profiles to avoid unrelated traffic. Empty configuration is rejected at startup.
    - `UPLOAD_URL`: (Optional) Remote HTTP endpoint for image uploads.
    - `UPLOAD_HEADERS`: (Optional) JSON string of HTTP headers for uploads (e.g., `{"X-API-Key": "your-token"}`).
    - `DET_UPLOAD_MODE`: (Optional) How to upload object detection data. `1`=included with snap, `2`=det first then snap (default), `3`=det first then snap alone (without det).
    - `UPLOAD_OVERLAY`: (Optional) Comma-separated overlay types for the upload snap. `timestamp,bbox` (default) includes both; `timestamp` for timestamp only; `bbox` for bbox only; `none` for raw JPEG.
    - `SAVE_DIR`: (Optional) Directory name for saving completed images to disk. Host path: `./{SAVE_DIR}`, container path: `/data/{SAVE_DIR}`. Leave empty to disable.
-   - `MULTI_SESSION`: (Optional) `1` enables multi-session uplink. For each image the reassembler issues `NUM_SESSIONS` extra LoRaWAN sessions (default 2, the firmware maximum), hands their DevAddr and keys to the camera (fPort 5) and decodes the frames sent on them itself from the gateway bridge topics (`GATEWAY_TOPIC_PREFIX`, default `kr920`). The sessions are not registered in ChirpStack, so ChirpStack never answers them with MAC commands. Their DevAddrs come from `SESSION_DEVADDR_PREFIX` (default `fe000000/7`), which must lie outside the network's NetID range. Requirements: the gateway bridge must not filter uplinks by NetID, and the MQTT user must be allowed to subscribe to the gateway topics.
+   - `GATEWAY_TOPIC_PREFIX`: Gateway bridge MQTT topic prefix(es), comma-separated (default `kr920`).
+   - `SESSION_DEVADDR_PREFIX`: Address prefix for additional sessions (default `fe000000/7`); choose a range outside the network NetID. Additional sessions are enabled per profile through `DEVICE_PROFILES`; the MQTT account must be allowed to subscribe to gateway topics and Gateway Bridge must not filter their uplinks by NetID.
+   - `APP_UPLOAD`: (Optional) JSON object keyed by ChirpStack application ID. Each entry can override `url`, `headers`, and `save_dir`; omitted fields use the global upload/storage settings. Application-specific storage paths must be writable and mounted into the streamer container to persist on the host.
+   - `REDIS_URL`: Redis connection URL (template default `redis://redis:6379`).
    - `TZ`: Local timezone (e.g., `Asia/Seoul`).
    - `LANG`: Locale (e.g., `ko_KR.UTF-8`).
 
@@ -187,7 +189,7 @@ upload `data`, independently of detection upload mode and image overlays.
 
 ### MP4 uplink
 
-FPort 6 carries a complete MP4 file using the same 9-byte fragment header and optional 2-byte system voltage as the FPort 1 JPEG protocol. The first fragment carries the total size; subsequent fragments carry the byte offset. The size is limited to 16,777,215 bytes. FPort 4 handles missing ranges and completion acknowledgements for both formats. A device must use a unique timestamp-based reassembly ID for each transfer and send one image or video at a time. Object detection payloads are not supported on FPort 6. Flag bit `0x08` indicates external-contact capture (`EXT_TRIGGERED`); it adds no header bytes and is retained as boolean `ext_triggered` in reassembly/upload metadata. No ambient-light bytes are consumed; legacy ALS payloads are unsupported. Videos are not displayed in the MJPEG stream.
+FPort 6 carries a complete MP4 file using the same 9-byte fragment header and optional 2-byte system voltage as the FPort 1 JPEG protocol. The first fragment carries the total size; subsequent fragments carry the byte offset. The size is limited to 16,777,215 bytes. FPort 4 handles missing ranges and completion acknowledgements for both formats. A device must use a unique timestamp-based reassembly ID for each transfer and send one image or video at a time. FPort 6 accepts a first `FLAG_OBJDET` fragment with the same 11-byte object entries as Snap. Detection bytes never count toward MP4 offsets; the first MP4 data starts at offset 0. Detection metadata is kept with that video transfer and included in upload `data.det` in modes 1/2; mode 3 sends DET first and omits it from the video upload. Flag bit `0x08` indicates external-contact capture (`EXT_TRIGGERED`); it adds no header bytes and is retained as boolean `ext_triggered` in reassembly/upload metadata. No ambient-light bytes are consumed; legacy ALS payloads are unsupported. Videos are not displayed in the MJPEG stream.
 
 ### Automatic Upload
 If `UPLOAD_URL` is set, the system performs a `multipart/form-data` POST request when reassembly is complete. The uploaded `snap` is a composed JPEG with timestamp overlay (and bbox overlay if available).
@@ -205,12 +207,12 @@ If `UPLOAD_URL` is set, the system performs a `multipart/form-data` POST request
     - `det`: Object detection list (optional, mode-dependent).
     - `orientation`: Optional object with `roll`, `pitch`, `heading` in degrees; unavailable heading is `null`.
 
-MP4 uploads use the same endpoint, `deviceId`, `_timestamp`, and `data` fields, but replace `snap` with `video` (filename `video.mp4`, content type `video/mp4`). The data contains `ext_triggered` and `system_voltage`, `transfer_sec`, `video_bytes`, and `bytes_per_sec` when available. Video bytes are not re-encoded or overlaid. The streamer also extracts the first frame with ffmpeg as a JPEG at the video's own resolution and sends it in the same request as `video_thumbnail` (filename `video_thumbnail.jpg`, content type `image/jpeg`), which IOTOWN shows as the video's thumbnail. If extraction fails, the video is uploaded without it. Thumbnails are not written to `SAVE_DIR`.
+MP4 uploads use the same endpoint, `deviceId`, `_timestamp`, and `data` fields, but replace `snap` with `video` (filename `video.mp4`, content type `video/mp4`). The data contains `ext_triggered` and `system_voltage`, `transfer_sec`, `video_bytes`, and `bytes_per_sec` when available, plus `det` according to `DET_UPLOAD_MODE`. Video bytes are not re-encoded or overlaid. The streamer also extracts the first frame with ffmpeg as a JPEG at the video's own resolution and sends it in the same request as `video_thumbnail` (filename `video_thumbnail.jpg`, content type `image/jpeg`), which IOTOWN shows as the video's thumbnail. If extraction fails, the video is uploaded without it. Thumbnails are not written to `SAVE_DIR`.
 
-**`DET_UPLOAD_MODE` behavior:**
-- **1**: Detection data is included in the `data` field of a single upload with `snap`.
-- **2** (default): Detection data is uploaded first (no `snap`). When reassembly completes, `snap` (with bbox overlay) + detection data is uploaded again.
-- **3**: Detection data is uploaded first (no `snap`). When reassembly completes, `snap` without detection data is uploaded separately.
+**`DET_UPLOAD_MODE` behavior (Snap and Video):**
+- **1**: Detection data is included in the `data` field of a single upload with `snap` or `video`.
+- **2** (default): Detection data is uploaded first (no `snap`). When reassembly completes, `snap` or `video` + detection data is uploaded again. Overlay applies only to Snap.
+- **3**: Detection data is uploaded first (no `snap`). When reassembly completes, `snap` or `video` without detection data is uploaded separately.
 
 ## Validation
 
@@ -221,7 +223,7 @@ docker compose build
 docker run --rm --network none \
   --mount type=bind,source="$PWD",target=/workspace,readonly \
   --entrypoint python3 edgeeye_reassembler \
-  -m unittest discover -s /workspace/tests -p test_orientation.py
+  -m unittest discover -s /workspace/tests -p 'test_*.py'
 
 # Use a dedicated disposable Redis; never point this check at production Redis.
 docker network create --internal edgeeye-orientation-test
@@ -231,6 +233,10 @@ docker run --rm --network edgeeye-orientation-test \
   -e REDIS_URL=redis://edgeeye-orientation-test-redis \
   --mount type=bind,source="$PWD/tests",target=/root/tests,readonly \
   --entrypoint node edgeeye_mjpeg_streamer /root/tests/test_orientation_upload.mjs
+docker run --rm --network edgeeye-orientation-test \
+  -e REDIS_URL=redis://edgeeye-orientation-test-redis \
+  --mount type=bind,source="$PWD/tests",target=/root/tests,readonly \
+  --entrypoint node edgeeye_mjpeg_streamer /root/tests/test_video_detection_upload.mjs
 docker rm -f edgeeye-orientation-test-redis
 docker network rm edgeeye-orientation-test
 ```

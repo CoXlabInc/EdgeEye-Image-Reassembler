@@ -15,7 +15,7 @@ Two services communicate through **Redis** and receive LoRaWAN uplinks from Chir
 docker compose up -d --build
 ```
 
-Required `.env` keys: `MQTT_URL`, `REDIS_URL`, `DEVICE_PROFILE_ID`
+Configure `.env` from `.env.template`: `MQTT_URL` and `REDIS_URL` have Compose defaults; set the required `DEVICE_PROFILES`. `MQTT_USER` and `MQTT_PASS` are forwarded to the reassembler when provided.
 
 ## Redis key conventions
 
@@ -67,9 +67,9 @@ Bit `0x08` is `EXT_TRIGGERED`: the capture was initiated by an external contact.
 
 ### Uplink — MP4 Fragment (FPORT 6)
 
-The same header and retransmission protocol applies to a single complete MP4 file, with a maximum size of 16,777,215 bytes. `FLAG_OBJDET` is invalid. The device must use a unique reassembly ID per transfer and send only one image or video at a time. The ID retains the image protocol's timestamp semantics. Completed video is stored and uploaded byte-for-byte; it is not shown in the MJPEG stream. For upload, the streamer extracts the first frame with ffmpeg and sends it as `video_thumbnail` in the same request (IOTOWN's `{videoField}_thumbnail` rule); if extraction fails, the video is uploaded alone.
+The same header and retransmission protocol applies to a single complete MP4 file, with a maximum size of 16,777,215 bytes. A first `FLAG_OBJDET` frame carries the same 11-byte detection entries as Snap; its bytes do not advance the MP4 cursor. Preserve detections in per-video completion metadata and upload them according to `DET_UPLOAD_MODE` (1/2 include with video; 3 DET-only first). The device must use a unique reassembly ID per transfer and send only one image or video at a time. The ID retains the image protocol's timestamp semantics. Completed video is stored and uploaded byte-for-byte; it is not shown in the MJPEG stream. For upload, the streamer extracts the first frame with ffmpeg and sends it as `video_thumbnail` in the same request (IOTOWN's `{videoField}_thumbnail` rule); if extraction fails, the video is uploaded alone.
 
-### Uplink — Object Detection (FPORT 1, FLAG_OBJDET)
+### Uplink — Object Detection (FPORT 1 or 6, FLAG_OBJDET)
 
 When `FLAG_OBJDET` (0x20) is set (first fragment only), the payload contains object detection data instead of image data. Each object is 11 bytes:
 
@@ -137,6 +137,6 @@ Adds up to 2 extra LoRaWAN sessions: Reassembly ID (5B) + Session0 DevAddr/NwkSK
 ## Caveats
 
 - `.env` is `.gitignore`d. Update `.env.template` when adding new variables.
-- `DEVICE_PROFILE_ID` is a Chirpstack Device Profile UUID. Use a dedicated EdgeEye profile to filter unrelated traffic.
+- `DEVICE_PROFILES` lists ChirpStack Device Profile UUIDs with per-profile extra session counts (0–2). Use dedicated EdgeEye profiles to filter unrelated traffic.
 - Streamer's `sharp` uses `failOn: 'none'` mode (renders partial JPEGs).
 - Partial images are stored in Redis during reassembly, so the streamer shows real-time progress.

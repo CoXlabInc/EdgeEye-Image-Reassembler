@@ -413,6 +413,7 @@ async function doUploadVideo(device, epoch) {
     for (const key of ['system_voltage', 'ext_triggered', 'transfer_sec', 'video_bytes', 'bytes_per_sec']) {
         if (meta[key] != null) data[key] = meta[key];
     }
+    if (detUploadMode !== 3 && meta.det) data.det = meta.det;
     const thumbnail = await makeVideoThumbnail(device, video);
     const form = new FormData();
     form.append('video', new Blob([video], { type: 'video/mp4' }), 'video.mp4');
