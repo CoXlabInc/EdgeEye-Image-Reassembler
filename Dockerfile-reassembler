@@ -1,7 +1,7 @@
 FROM python:3-alpine
 WORKDIR /root/
 
-RUN apk add --no-cache nodejs
+RUN apk add --no-cache nodejs tzdata
 RUN python3 -m pip install redis
 RUN python3 -m pip install pillow
 RUN python3 -m pip install numpy
@@ -10,6 +10,7 @@ RUN python3 -m pip install paho-mqtt
 RUN python3 -m pip install cryptography
 
 COPY ./post-processor .
+COPY ./management ./management
 
 # Default environment variables (can be overridden)
 ENV MQTT_URL="mqtt://localhost:1883"

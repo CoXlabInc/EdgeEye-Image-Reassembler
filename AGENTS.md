@@ -8,14 +8,15 @@ Two services communicate through **Redis** and receive LoRaWAN uplinks from Chir
 |---|---|---|---|---|
 | `edgeeye_reassembler` | Python 3 | `post-processor/EdgeEye.py` | Image and video fragment reassembly |
 | `mjpeg_streamer` | Node.js (ESM) | `mjpeg-streamer/app.js` | MJPEG HTTP streaming + composite + HTTP upload |
+| `edgeeye_settings` | Node.js (ESM) | `management/server.mjs` | Settings UI and connection apply control on the private admin network |
 
 ## Run
 
 ```bash
-docker compose up -d --build
+docker compose --profile ssh-admin up -d --build
 ```
 
-Configure `.env` from `.env.template`: `MQTT_URL` and `REDIS_URL` have Compose defaults; set the required `DEVICE_PROFILES`. `MQTT_USER` and `MQTT_PASS` are forwarded to the reassembler when provided.
+Set MQTT, profiles and uploads through `/settings`. Use the SSH tunnel or the authenticated external proxy described in README. Compose imports legacy `.env` values once. The settings volume is independent of Redis and supervisors switch workers by connection generation.
 
 ## Redis key conventions
 

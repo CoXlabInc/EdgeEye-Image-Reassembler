@@ -1,12 +1,14 @@
 import base64
 import json
 import io
+import os
 import sys
 import asyncio
 import threading
 import traceback
 import argparse
 import random
+import signal
 import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
@@ -18,6 +20,21 @@ from PIL import Image, ImageFile
 from session_manager import SessionManager
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
+
+
+def report_worker(state):
+    target = os.environ.get('EDGEEYE_WORKER_READY')
+    if target:
+        temporary = target + '.tmp'
+        with open(temporary, 'w', encoding='ascii') as handle:
+            handle.write(state)
+        os.replace(temporary, target)
+
+
+async def check_redis(url):
+    async with redis.from_url(url, socket_connect_timeout=4, socket_timeout=4) as client:
+        await client.ping()
+
 
 def parse_device_profiles(spec, max_sessions):
     """Parse "PROFILE_ID[:SESSIONS],..." into {profile_id: virtual sessions, 0 = single session}."""
@@ -51,6 +68,9 @@ class ImageReassembler:
         self.pool = None
         self.event_loop = None
         self.mqtt_client = None
+        self.pending_subscriptions = set()
+        self.subscription_failed = False
+        self.worker_probe = os.environ.get('EDGEEYE_WORKER_PROBE') == '1'
         self.device_locks = {} # Per-device locks to ensure sequential processing
 
         self.FLAG_FIRST_FRAG = 0x01
@@ -104,18 +124,19 @@ class ImageReassembler:
         # Use a unique client ID to avoid session conflicts
         client_id = f"edgeeye-reassembler-{random.randint(1000, 9999)}"
         self.mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id)
+        self.mqtt_client.connect_timeout = 5
         if self.mqtt_info.get('user') and self.mqtt_info.get('pass'):
             self.mqtt_client.username_pw_set(self.mqtt_info['user'], self.mqtt_info['pass'])
             
         self.mqtt_client.on_connect = self._on_mqtt_connect
         self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
-        self.mqtt_client.on_message = self._on_mqtt_message
+        if not self.worker_probe:
+            self.mqtt_client.on_message = self._on_mqtt_message
         self.mqtt_client.on_subscribe = self._on_mqtt_subscribe
+        self._message_count = 0
         
         print(f"Connecting to MQTT Broker: {host}:{port} with ClientID: {client_id}...")
         self.mqtt_client.connect(host, port, 60)
-        
-        self._message_count = 0
         
         return self.mqtt_client
 
@@ -136,20 +157,34 @@ class ImageReassembler:
     def _on_mqtt_connect(self, client, userdata, flags, reason_code, properties):
         if reason_code == 0:
             print(f"Connected to MQTT Broker (Reason Code: {reason_code})")
-            client.subscribe("application/+/device/+/event/up")
+            self.pending_subscriptions.clear()
+            self.subscription_failed = False
+            topics = ["application/+/device/+/event/up"]
             if self.sessions is not None:
-                # Frames on virtual sessions never reach the application topics: ChirpStack
-                # does not know those sessions. They are taken from the gateway bridge instead.
-                for topic in self.sessions.gateway_topics:
-                    client.subscribe(topic)
+                topics.extend(self.sessions.gateway_topics)
+            for topic in topics:
+                result, mid = client.subscribe(topic)
+                if result == mqtt.MQTT_ERR_SUCCESS:
+                    self.pending_subscriptions.add(mid)
+                else:
+                    self.subscription_failed = True
         else:
             print(f"Failed to connect to MQTT Broker (Reason Code: {reason_code})")
 
     def _on_mqtt_disconnect(self, client, userdata, flags, reason_code, properties):
         print(f"Disconnected from MQTT Broker (Reason Code: {reason_code})")
+        if not self.worker_probe:
+            report_worker('starting')
 
     def _on_mqtt_subscribe(self, client, userdata, mid, reason_codes, properties):
         print(f"Subscribed to topic (MID: {mid}, Reason Codes: {reason_codes})")
+        self.pending_subscriptions.discard(mid)
+        if any(code.is_failure for code in reason_codes):
+            self.subscription_failed = True
+        if not self.pending_subscriptions and not self.subscription_failed:
+            report_worker('ready')
+            if self.worker_probe:
+                client.disconnect()
 
     def _on_mqtt_message(self, client, userdata, msg):
         self._message_count += 1
@@ -790,31 +825,42 @@ class ImageReassembler:
         await r.publish(f"EdgeEye:updated:{dev_eui}", f"video:{epoch}")
 
 if __name__ == '__main__':
+    managed = sys.argv[1:] == ['--managed']
+    env = os.environ if managed else {}
     parser = argparse.ArgumentParser(description="EdgeEye Image Reassembler (Chirpstack v4 MQTT)")
-    parser.add_argument("--mqtt_url", help="Chirpstack MQTT broker URL", required=True)
-    parser.add_argument("--mqtt_user", help="MQTT username", required=False, default=None)
-    parser.add_argument("--mqtt_pass", help="MQTT password", required=False, default=None)
-    parser.add_argument("--redis_url", help="Redis URL for context storage", required=True)
-    parser.add_argument("--device_profiles", required=True,
+    parser.add_argument("--mqtt_url", help="Chirpstack MQTT broker URL", required=not managed, default=env.get('MQTT_URL'))
+    parser.add_argument("--mqtt_user", help="MQTT username", default=env.get('MQTT_USER'))
+    parser.add_argument("--mqtt_pass", help="MQTT password", default=env.get('MQTT_PASS'))
+    parser.add_argument("--redis_url", help="Redis URL for context storage", required=not managed, default=env.get('REDIS_URL'))
+    parser.add_argument("--device_profiles", required=not managed, default=env.get('DEVICE_PROFILES', ''),
                         help="Device profiles and virtual sessions per image, e.g. "
                              "'PROFILE_A:0,PROFILE_B:2' (0 = single session, up to 2)")
-    parser.add_argument("--gateway_topic_prefix", default="kr920",
+    parser.add_argument("--gateway_topic_prefix", default=env.get('GATEWAY_TOPIC_PREFIX', 'kr920'),
                         help="Gateway bridge MQTT topic prefix(es), comma-separated, e.g. kr920")
-    parser.add_argument("--session_devaddr_prefix", default="fe000000/7",
+    parser.add_argument("--session_devaddr_prefix", default=env.get('SESSION_DEVADDR_PREFIX', 'fe000000/7'),
                         help="DevAddr prefix for virtual sessions, outside the network's NetID range")
-    args = parser.parse_args()
+    args = parser.parse_args([] if managed else None)
 
     mqtt_info = {
         'url': args.mqtt_url.strip(),
         'user': args.mqtt_user.strip() if args.mqtt_user else None,
-        'pass': args.mqtt_pass.strip() if args.mqtt_pass else None
+        'pass': (args.mqtt_pass if managed else args.mqtt_pass.strip()) if args.mqtt_pass else None
     }
 
     print(f"EdgeEye Reassembler starting...")
-    print(f"MQTT Broker: {mqtt_info['url']}")
+
+    if managed:
+        try:
+            asyncio.run(check_redis(args.redis_url))
+        except Exception as error:
+            print(f"Redis connection failed: {type(error).__name__}", file=sys.stderr)
+            sys.exit(1)
 
     try:
         profile_sessions = parse_device_profiles(args.device_profiles, SessionManager.MAX_SESSIONS)
+        if not profile_sessions and managed:
+            report_worker('ready')
+            sys.exit(0)
         if not profile_sessions:
             raise ValueError("set --device_profiles, e.g. PROFILE_ID:0")
     except ValueError as e:
@@ -841,4 +887,6 @@ if __name__ == '__main__':
         session_manager=session_manager,
     )
     processor.start()
+    if managed:
+        signal.signal(signal.SIGTERM, lambda *_: processor.mqtt_client.disconnect())
     processor.loop_forever()

@@ -12,6 +12,7 @@ import { Command } from 'commander';
 const program = new Command();
 
 import redis from 'redis';
+import { Agent } from 'undici';
 import pjson from './package.json' with { type: 'json' }
 
 program
@@ -31,6 +32,7 @@ const redisUrl = program.opts().redis || process.env.REDIS_URL || 'redis://local
 const port = program.opts().port || 8080;
 const uploadUrl = program.opts().uploadUrl || process.env.UPLOAD_URL || '';
 const uploadHeaders = program.opts().uploadHeaders || process.env.UPLOAD_HEADERS || '';
+const insecureUploadDispatcher = new Agent({ connect: { rejectUnauthorized: false } });
 const detUploadMode = program.opts().detUploadMode || parseInt(process.env.DET_UPLOAD_MODE) || 2;
 const uploadOverlayStr = program.opts().uploadOverlay || process.env.UPLOAD_OVERLAY || 'timestamp,bbox';
 const overlayParts = uploadOverlayStr.toLowerCase().split(',').map(s => s.trim());
@@ -40,24 +42,60 @@ const uploadOverlay = {
 };
 const saveDir = program.opts().saveDir || process.env.SAVE_DIR || '';
 const appUploadConfigs = process.env.APP_UPLOAD ? JSON.parse(process.env.APP_UPLOAD) : {};
+const settingsDirectory = process.env.EDGEEYE_SETTINGS_DIR;
+const workerReady = process.env.EDGEEYE_WORKER_READY;
+const workerProbe = process.env.EDGEEYE_WORKER_PROBE === '1';
 
-function resolveAppConfig(appId) {
-    return (appId && appUploadConfigs[appId]) || null;
+let reportedWorkerState;
+async function reportWorker(state) {
+    if (!workerReady || reportedWorkerState === state) return;
+    reportedWorkerState = state;
+    await fs.writeFile(workerReady + '.tmp', state, { mode: 0o600 });
+    await fs.rename(workerReady + '.tmp', workerReady);
 }
 
-function getUploadUrl(appId) {
-    const cfg = resolveAppConfig(appId);
-    return cfg?.url || uploadUrl;
+async function getUploadConfig(appId) {
+    if (settingsDirectory) {
+        const { upload } = JSON.parse(await fs.readFile(path.join(settingsDirectory, 'settings.json'), 'utf8'));
+        const app = upload.apps.find(record => record.id === appId);
+        return {
+            url: app?.url || upload.url,
+            headers: Object.fromEntries((app?.headers ?? upload.headers).map(({ name, value }) => [name, value])),
+            dir: app?.saveDir || upload.saveDir,
+            mode: upload.mode, tlsVerify: upload.tlsVerify,
+            overlay: { timestamp: upload.timestamp, bbox: upload.bbox },
+        };
+    }
+
+    const app = appId && Object.hasOwn(appUploadConfigs, appId) ? appUploadConfigs[appId] : null;
+    return {
+        url: app?.url || uploadUrl,
+        headers: app?.headers ?? uploadHeaders,
+        dir: app?.save_dir || saveDir,
+        mode: detUploadMode, tlsVerify: process.env.UPLOAD_TLS_VERIFY !== 'false', overlay: uploadOverlay,
+    };
 }
 
-function getUploadHeaders(appId) {
-    const cfg = resolveAppConfig(appId);
-    return cfg?.headers ? JSON.stringify(cfg.headers) : uploadHeaders;
+function uploadRequestHeaders(headers) {
+    return new Headers(typeof headers === 'string' ? JSON.parse(headers || '{}') : headers);
 }
 
-function getSaveDir(appId) {
-    const cfg = resolveAppConfig(appId);
-    return cfg?.save_dir || saveDir;
+async function prepareSaveDirectory(dir) {
+    if (!settingsDirectory || path.isAbsolute(dir)) {
+        await fs.mkdir(dir, { recursive: true });
+        return dir;
+    }
+    let directory = process.env.EDGEEYE_MEDIA_DIR || '/data/media';
+    if (dir === '.') return directory;
+    for (const part of dir.split('/')) {
+        if (!part || part === '.' || part === '..') throw new Error('Invalid save folder');
+        directory = path.join(directory, part);
+        await fs.mkdir(directory).catch(error => {
+            if (error.code !== 'EEXIST') throw error;
+        });
+        if (!(await fs.lstat(directory)).isDirectory()) throw new Error('Invalid save folder');
+    }
+    return directory;
 }
 const boundaryID = "boundary_id";
 const HEX16_RE = /^[a-f0-9]{16}$/;
@@ -77,25 +115,34 @@ const safeFetchMessages = new Set([
 
 // Primary Redis client for data fetching
 var redisClient = redis.createClient({
-    url: redisUrl
+    url: redisUrl,
+    socket: workerProbe ? { connectTimeout: 8000, reconnectStrategy: false } : undefined,
 });
+redisClient.on('error', error => console.error('Redis error:', error.code || error.name));
 
 try {
     await redisClient.connect();
     console.log('Redis connected');
 } catch(error) {
     console.error('Redis connect fail');
-    console.error(error);
+    console.error(error.code || error.name);
     process.exit(1);
 }
 
 // Uploads run independently of MJPEG viewers.
 const globalSub = redisClient.duplicate();
+globalSub.on('error', error => console.error('Redis subscriber error:', error.code || error.name));
 await globalSub.connect();
+if (workerProbe) {
+    await redisClient.ping();
+    await globalSub.pSubscribe('EdgeEye:updated:*', () => {});
+    await reportWorker('ready');
+    await Promise.all([redisClient.disconnect(), globalSub.disconnect()]);
+    process.exit(0);
+}
 await globalSub.pSubscribe('EdgeEye:updated:*', async (message, channel) => {
     const device = channel.replace('EdgeEye:updated:', '');
     if (message.startsWith('metadata:')) {
-        if (detUploadMode < 2) return;
         try {
             await postCaptureMetadata(device, JSON.parse(message.slice('metadata:'.length)));
         } catch (error) {
@@ -105,7 +152,7 @@ await globalSub.pSubscribe('EdgeEye:updated:*', async (message, channel) => {
         doUploadVideo(device, message.slice(6)).catch(e =>
             console.error(`[${device}] Video handling failed: ${e.message}`));
     } else if (message === 'updated') {
-        doUpload(device);
+        doUpload(device).catch(error => console.error(`[${device}] Snap handling failed: ${error.message}`));
     }
 });
 
@@ -237,16 +284,17 @@ function describeFetchError(error) {
     return details;
 }
 
-async function fetchUpload(device, kind, url, options) {
+async function fetchUpload(device, kind, url, options, tlsVerify) {
     const started = performance.now();
     try {
-        return await fetch(url, options);
+        return await fetch(url, { ...options, dispatcher: tlsVerify ? undefined : insecureUploadDispatcher });
     } catch (error) {
         const target = typeof url === 'string' && URL.canParse(url) ? new URL(url) : null;
         const details = {
             method: options.method,
             origin: target?.origin,
             elapsed_ms: Math.round(performance.now() - started),
+            tls_verify: tlsVerify,
             error: describeFetchError(error),
         };
         if (!target) details.url_error = 'Invalid URL';
@@ -257,8 +305,8 @@ async function fetchUpload(device, kind, url, options) {
 }
 
 async function postCaptureMetadata(device, meta) {
-    const url = getUploadUrl(meta.app_id);
-    if (!url) return;
+    const { url, headers, mode, tlsVerify } = await getUploadConfig(meta.app_id);
+    if (!url || mode < 2) return;
     const body = { deviceId: device };
 
     appendTimestamp(body, device, meta.sense_time);
@@ -270,13 +318,13 @@ async function postCaptureMetadata(device, meta) {
 
     console.log(`[${device}] Early metadata body: ${JSON.stringify(body)}`);
 
-    const configuredHeaders = getUploadHeaders(meta.app_id);
-    const headers = configuredHeaders ? JSON.parse(configuredHeaders) : {};
-    headers['Content-Type'] = 'application/json';
-    const resp = await fetchUpload(device, 'Early metadata', url, { method: 'POST', headers, body: JSON.stringify(body) });
+    const requestHeaders = uploadRequestHeaders(headers);
+    requestHeaders.set('Content-Type', 'application/json');
+    const resp = await fetchUpload(device, 'Early metadata', url,
+        { method: 'POST', headers: requestHeaders, body: JSON.stringify(body) }, tlsVerify);
     if (!resp) return;
     if (resp.ok) {
-        console.log(`[${device}] Early metadata uploaded to ${url}`);
+        console.log(`[${device}] Early metadata uploaded`);
     } else {
         const text = await resp.text();
         console.error(`[${device}] Early metadata upload failed (${resp.status}): ${text}`);
@@ -304,14 +352,15 @@ function appendTimestamp(target, device, senseTime) {
     }
 }
 
-async function postComposite(device, meta, senseTime, includeEarlyMetadata, overlay) {
+async function postComposite(device, meta, senseTime, config) {
     const [jpegBuffer, detRaw] = await Promise.all([
         redisClient.GET(redis.commandOptions({ returnBuffers: true }), `ImageToRtsp:${device}:image:last`),
         redisClient.GET(`ImageToRtsp:${device}:det:last`),
     ]);
     if (!jpegBuffer) return;
 
-    const appId = meta.app_id;
+    const { url, headers, mode, overlay, tlsVerify } = config;
+    const includeEarlyMetadata = mode !== 3;
     const detections = includeEarlyMetadata && overlay.bbox && detRaw ? JSON.parse(detRaw) : null;
 
     const image = sharp(jpegBuffer, { failOn: 'none' });
@@ -336,22 +385,20 @@ async function postComposite(device, meta, senseTime, includeEarlyMetadata, over
     form.append('data', JSON.stringify(dataPayload));
     console.log(`[${device}] Composite data payload: ${JSON.stringify({...dataPayload, _timestamp: senseTime})}`);
 
-    const url = getUploadUrl(appId);
-    const headers = getUploadHeaders(appId) ? JSON.parse(getUploadHeaders(appId)) : {};
-    const resp = await fetchUpload(device, 'Snap', url, { method: 'POST', headers, body: form });
+    const resp = await fetchUpload(device, 'Snap', url,
+        { method: 'POST', headers: uploadRequestHeaders(headers), body: form }, tlsVerify);
     if (!resp) return;
     if (resp.ok) {
-        console.log(`[${device}] Composite uploaded to ${url}`);
+        console.log(`[${device}] Composite uploaded`);
     } else {
         const text = await resp.text();
         console.error(`[${device}] Composite upload failed (${resp.status}): ${text}`);
     }
 }
 
-async function saveImages(device, senseTime, hasDet, appId) {
-    const dir = getSaveDir(appId);
-    if (!dir) return;
-    await fs.mkdir(dir, { recursive: true });
+async function saveImages(device, senseTime, hasDet, config) {
+    if (!config.dir) return;
+    const dir = await prepareSaveDirectory(config.dir);
     const jpegBuffer = await redisClient.GET(
         redis.commandOptions({ returnBuffers: true }),
         `ImageToRtsp:${device}:image:last`
@@ -361,7 +408,7 @@ async function saveImages(device, senseTime, hasDet, appId) {
     const ts = new Date(senseTime).toISOString().replace(/[:.]/g, '-');
     const filepath = path.join(dir, `${device}_${ts}_det.jpg`);
 
-    if (hasDet && uploadOverlay.bbox) {
+    if (hasDet && config.overlay.bbox) {
         const detRaw = await redisClient.GET(`ImageToRtsp:${device}:det:last`);
         const detections = detRaw ? JSON.parse(detRaw) : null;
         const image = sharp(jpegBuffer, { failOn: 'none' });
@@ -369,7 +416,7 @@ async function saveImages(device, senseTime, hasDet, appId) {
         const timestampStr = new Date(senseTime).toLocaleString('sv-SE', {
             timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone
         });
-        const composites = buildComposites(metadata, timestampStr, detections, uploadOverlay);
+        const composites = buildComposites(metadata, timestampStr, detections, config.overlay);
         const composed = await image.composite(composites).jpeg().toBuffer();
         await fs.writeFile(filepath, composed);
     } else {
@@ -383,18 +430,19 @@ async function doUpload(device) {
     if (!metaRaw) return;
     const meta = JSON.parse(metaRaw);
     const appId = meta.app_id;
+    const config = await getUploadConfig(appId);
     const senseTime = meta.sense_time || "Unknown";
     const hasDet = meta.det && meta.det.length > 0;
-    console.log(`[${device}] Upload triggered (app=${appId}, mode=${detUploadMode}, overlay=${uploadOverlayStr})`);
+    console.log(`[${device}] Upload triggered (app=${appId}, mode=${config.mode})`);
 
-    await saveImages(device, senseTime, hasDet, appId).catch(e =>
+    await saveImages(device, senseTime, hasDet, config).catch(e =>
         console.error(`[${device}] Save failed: ${e.message}`)
     );
 
-    if (!getUploadUrl(appId)) return;
+    if (!config.url) return;
 
     try {
-        await postComposite(device, meta, senseTime, detUploadMode !== 3, uploadOverlay);
+        await postComposite(device, meta, senseTime, config);
     } catch (e) {
         console.error(`[${device}] Upload error: ${e.message}`);
     }
@@ -432,23 +480,22 @@ async function doUploadVideo(device, epoch) {
     const video = await redisClient.GET(redis.commandOptions({ returnBuffers: true }), videoKey);
     if (!video) return;
     const senseTime = meta.sense_time || 'Unknown';
-    const dir = getSaveDir(meta.app_id);
-    if (dir) {
+    const { url, headers, mode, tlsVerify, dir: saveFolder } = await getUploadConfig(meta.app_id);
+    if (saveFolder) {
         try {
-            await fs.mkdir(dir, { recursive: true });
+            const dir = await prepareSaveDirectory(saveFolder);
             const ts = new Date(senseTime).toISOString().replace(/[:.]/g, '-');
             await fs.writeFile(path.join(dir, `${device}_${ts}_${epoch}.mp4`), video);
         } catch (e) {
             console.error(`[${device}] Video save failed: ${e.message}`);
         }
     }
-    const url = getUploadUrl(meta.app_id);
     if (!url) return;
     const data = {};
     for (const key of ['system_voltage', 'transfer_sec', 'video_bytes', 'bytes_per_sec']) {
         if (meta[key] != null) data[key] = meta[key];
     }
-    appendCaptureMetadata(data, meta, detUploadMode !== 3);
+    appendCaptureMetadata(data, meta, mode !== 3);
     const thumbnail = await makeVideoThumbnail(device, video);
     const form = new FormData();
     form.append('video', new Blob([video], { type: 'video/mp4' }), 'video.mp4');
@@ -456,11 +503,11 @@ async function doUploadVideo(device, epoch) {
     form.append('deviceId', device);
     appendTimestamp(form, device, senseTime);
     form.append('data', JSON.stringify(data));
-    const headers = getUploadHeaders(meta.app_id) ? JSON.parse(getUploadHeaders(meta.app_id)) : {};
-    const resp = await fetchUpload(device, 'Video', url, { method: 'POST', headers, body: form });
+    const resp = await fetchUpload(device, 'Video', url,
+        { method: 'POST', headers: uploadRequestHeaders(headers), body: form }, tlsVerify);
     if (!resp) return;
     if (!resp.ok) console.error(`[${device}] Video upload failed (${resp.status}): ${await resp.text()}`);
-    else console.log(`[${device}] Video uploaded to ${url}${thumbnail ? ' with thumbnail' : ''}`);
+    else console.log(`[${device}] Video uploaded${thumbnail ? ' with thumbnail' : ''}`);
 }
 
 async function gatherDeviceData() {
@@ -503,7 +550,7 @@ async function gatherDeviceData() {
     return rows;
 }
 
-async function handleRoot(res) {
+async function handleRoot(res, showSettings) {
     const rows = await gatherDeviceData();
 
     const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -532,6 +579,7 @@ a:hover{text-decoration:underline}
 .overlay .close{position:absolute;top:16px;right:24px;color:#fff;font-size:36px;cursor:pointer;line-height:1;font-weight:bold}
 </style></head><body>
 <h1>EdgeEye Image Reassembler</h1>
+${showSettings ? '<nav><a href="/settings">Settings</a></nav>' : ''}
 <div class="table-scroll"><table id="devices"><thead><tr><th>DevEUI</th><th>Last Activity</th><th>Reassembly</th><th>Roll</th><th>Pitch</th><th>Heading</th><th>View</th></tr></thead><tbody>`;
 
     html += buildRows(rows, esc);
@@ -646,8 +694,12 @@ var server = http.createServer(async (req, res) => {
     let path = uri[0].split('/').slice(1);
     let params = new URLSearchParams(uri[1]);
     
-    if (path.length === 0 || (path.length === 1 && path[0] === '')) {
-        await handleRoot(res);
+    if (path[0] === 'settings' || path[0] === 'api') {
+        res.writeHead(404).end('Not Found');
+    } else if (!redisClient.isReady) {
+        res.writeHead(503).end('Redis unavailable');
+    } else if (path.length === 0 || (path.length === 1 && path[0] === '')) {
+        await handleRoot(res, req.headers['x-edgeeye-settings'] === '1');
     } else if (path.length === 1 && path[0] === 'stream') {
         await handleStream(res);
     } else if (path.length >= 1 && path[0] !== 'healthcheck' && path[0] !== '') {
@@ -714,7 +766,7 @@ var server = http.createServer(async (req, res) => {
                     const size = await fetchAndSendImage(res, bufferKey, timestampKey, true, detKey);
                     if (size) console.log(`[${device}] Updated frame sent: ${size} bytes`);
                     resetHeartbeat();
-                    doUpload(device);
+                    doUpload(device).catch(error => console.error(`[${device}] Snap handling failed: ${error.message}`));
                 }
             });
 
@@ -747,6 +799,13 @@ server.on('error', function(e) {
     process.exit(1);
 });
 
-server.listen(port, () => {
+server.listen(port, async () => {
+    await reportWorker('ready');
+    if (workerReady) {
+        setInterval(() => {
+            reportWorker(redisClient.isReady && globalSub.isReady ? 'ready' : 'starting')
+                .catch(error => console.error('Worker status:', error.code || error.name));
+        }, 1000).unref();
+    }
     console.log(`${pjson.name} started on port ${port}`);
 });

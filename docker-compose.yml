@@ -8,24 +8,22 @@ services:
   mjpeg_streamer:
     container_name: mjpeg_streamer
     image: edgeeye_mjpeg_streamer
-    build:
+    build: &streamer-build
       context: .
       dockerfile: Dockerfile-streamer
     restart: always
+    init: true
     logging:
       driver: "local"
     ports:
       - 8083:8080
     environment:
-      - TZ=${TZ:-UTC}
-      - LANG=${LANG:-en_US.UTF-8}
-      - UPLOAD_URL=${UPLOAD_URL:-}
-      - UPLOAD_HEADERS=${UPLOAD_HEADERS:-}
-      - SAVE_DIR=${SAVE_DIR:+/data/${SAVE_DIR}}
-      - APP_UPLOAD=${APP_UPLOAD:-}
+      EDGEEYE_SETTINGS_DIR: /settings-data
     volumes:
+      - settings-data:/settings-data
+      - ./saved_images:/data/media
       - ./${SAVE_DIR:-saved_images}:/data/${SAVE_DIR:-saved_images}
-    command: npm start -- -r ${REDIS_URL:-redis://redis} -u ${UPLOAD_URL:-} -M ${DET_UPLOAD_MODE:-2} -O ${UPLOAD_OVERLAY:-timestamp,bbox} ${SAVE_DIR:+-s /data/${SAVE_DIR}}
+    command: ["node", "management/worker.mjs", "streamer"]
 
   edgeeye_reassembler:
     container_name: edgeeye_reassembler
@@ -34,28 +32,66 @@ services:
       context: .
       dockerfile: Dockerfile-reassembler
     restart: always
+    init: true
     logging:
       driver: "local"
     environment:
-      - TZ=${TZ:-UTC}
-      - LANG=${LANG:-en_US.UTF-8}
-    command:
-      - python3
-      - -u
-      - EdgeEye.py
-      - --mqtt_url
-      - ${MQTT_URL:-tcp://mosquitto:1883}
-      - --mqtt_user
-      - ${MQTT_USER:-}
-      - --mqtt_pass
-      - ${MQTT_PASS:-}
-      - --redis_url
-      - ${REDIS_URL:-redis://redis}
-      - --device_profiles
-      - ${DEVICE_PROFILES:-}
-      - --gateway_topic_prefix
-      - ${GATEWAY_TOPIC_PREFIX:-kr920}
-      - --session_devaddr_prefix
-      - ${SESSION_DEVADDR_PREFIX:-fe000000/7}
+      EDGEEYE_SETTINGS_DIR: /settings-data
+    volumes:
+      - settings-data:/settings-data
+    command: ["node", "management/worker.mjs", "reassembler"]
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+  edgeeye_settings:
+    image: edgeeye_mjpeg_streamer
+    build: *streamer-build
+    restart: always
+    command: ["node", "management/server.mjs"]
+    logging:
+      driver: "local"
+    networks:
+      - admin
+    volumes:
+      - settings-data:/settings-data
+    environment:
+      - MQTT_URL=${MQTT_URL:-tcp://mosquitto:1883}
+      - MQTT_USER=${MQTT_USER:-}
+      - MQTT_PASS=${MQTT_PASS:-}
+      - REDIS_URL=${REDIS_URL:-redis://redis:6379}
+      - DEVICE_PROFILES=${DEVICE_PROFILES:-}
+      - GATEWAY_TOPIC_PREFIX=${GATEWAY_TOPIC_PREFIX:-kr920}
+      - SESSION_DEVADDR_PREFIX=${SESSION_DEVADDR_PREFIX:-fe000000/7}
+      - TZ=${TZ:-UTC}
+      - LANG=${LANG:-en_US.UTF-8}
+      - UPLOAD_URL=${UPLOAD_URL:-}
+      - UPLOAD_HEADERS=${UPLOAD_HEADERS:-}
+      - UPLOAD_TLS_VERIFY=${UPLOAD_TLS_VERIFY:-true}
+      - DET_UPLOAD_MODE=${DET_UPLOAD_MODE:-2}
+      - UPLOAD_OVERLAY=${UPLOAD_OVERLAY:-timestamp,bbox}
+      - SAVE_DIR=${SAVE_DIR:+/data/${SAVE_DIR}}
+      - APP_UPLOAD=${APP_UPLOAD:-}
+
+  edgeeye_admin_proxy:
+    image: nginx:stable-alpine
+    profiles: ["ssh-admin"]
+    restart: always
+    depends_on:
+      - edgeeye_settings
+      - mjpeg_streamer
+    ports:
+      - "127.0.0.1:8084:8080"
+    networks:
+      - default
+      - admin
+    volumes:
+      - ./proxy/ssh-admin.conf:/etc/nginx/conf.d/default.conf:ro
+    logging:
+      driver: "local"
+
+networks:
+  admin:
+    internal: true
+
+volumes:
+  settings-data:

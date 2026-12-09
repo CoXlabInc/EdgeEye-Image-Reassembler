@@ -34,48 +34,70 @@ the current transfer's sessions. Invalid reports do not release sessions.
 
 ## Setup
 
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/CoXlabInc/EdgeEye-Image-Reassembler.git
-   cd EdgeEye-Image-Reassembler
-   ```
+Clone the repository and open its directory.
 
-2. **Configure environment variables**:
-   Copy the template file and create your `.env` file:
-   ```bash
-   cp .env.template .env
-   ```
-   
-   Edit `.env` with your settings:
-   - `MQTT_URL`: Chirpstack MQTT broker URL.
-   - `MQTT_USER`: (Optional) MQTT username for authentication.
-   - `MQTT_PASS`: (Optional) MQTT password for authentication.
-     Docker Compose forwards both MQTT credentials to the reassembler. Set them when the broker requires authentication.
-   - `DEVICE_PROFILES`: Required. Comma-separated ChirpStack Device Profile IDs and extra session counts, e.g. `PROFILE_ID:0` for one single-session profile or `PROFILE_A:0,PROFILE_B:2` for multiple profiles. `0` uses a single session; `1` or `2` adds virtual sessions. Use dedicated EdgeEye profiles to avoid unrelated traffic. Empty configuration is rejected at startup.
-   - `UPLOAD_URL`: (Optional) Remote HTTP endpoint for image uploads.
-   - `UPLOAD_HEADERS`: (Optional) JSON string of HTTP headers for uploads (e.g., `{"X-API-Key": "your-token"}`).
-   - `DET_UPLOAD_MODE`: (Optional) When to upload object detections and external trigger events for Snap and Video. `1` is with media, `2` is early and with media (default), and `3` is early only.
-   - `UPLOAD_OVERLAY`: (Optional) Comma-separated overlay types for the upload snap. `timestamp,bbox` (default) includes both; `timestamp` for timestamp only; `bbox` for bbox only; `none` for raw JPEG.
-   - `SAVE_DIR`: (Optional) Directory name for saving completed images to disk. Host path: `./{SAVE_DIR}`, container path: `/data/{SAVE_DIR}`. Leave empty to disable.
-   - `GATEWAY_TOPIC_PREFIX`: Gateway bridge MQTT topic prefix(es), comma-separated (default `kr920`).
-   - `SESSION_DEVADDR_PREFIX`: Address prefix for additional sessions (default `fe000000/7`); choose a range outside the network NetID. Additional sessions are enabled per profile through `DEVICE_PROFILES`; the MQTT account must be allowed to subscribe to gateway topics and Gateway Bridge must not filter their uplinks by NetID.
-   - `APP_UPLOAD`: (Optional) JSON object keyed by ChirpStack application ID. Each entry can override `url`, `headers`, and `save_dir`; omitted fields use the global upload/storage settings. Application-specific storage paths must be writable and mounted into the streamer container to persist on the host.
-   - `REDIS_URL`: Redis connection URL (template default `redis://redis:6379`).
-   - `TZ`: Local timezone (e.g., `Asia/Seoul`).
-   - `LANG`: Locale (e.g., `ko_KR.UTF-8`).
-
-## Execution
-
-Start the system using Docker Compose:
-
-```bash
-docker-compose up -d --build
+```sh
+git clone https://github.com/CoXlabInc/EdgeEye-Image-Reassembler.git
+cd EdgeEye-Image-Reassembler
 ```
 
-Services:
-- `redis`: State storage and messaging.
-- `mjpeg_streamer`: HTTP MJPEG server (Port 8080).
-- `edgeeye_reassembler`: Image reassembly engine.
+### SSH access without an existing proxy
+
+Start the bundled proxy and services.
+
+```sh
+docker compose --profile ssh-admin up -d --build
+```
+
+Open the tunnel from your workstation (including PowerShell or Windows Terminal).
+
+```sh
+ssh -N -L 127.0.0.1:8084:127.0.0.1:8084 user@remote-host
+```
+
+Keep the SSH session open while using [Settings](http://127.0.0.1:8084/settings).
+The bundled proxy publishes port 8084 on the server's loopback address.
+Use this configuration on a host where local access is trusted.
+
+### Access through an existing Docker proxy
+
+Start the services with `docker compose up -d --build`. Connect the proxy to
+the project's `admin` network. For a project named `edgeeye`, use
+`docker network connect edgeeye_admin YOUR_PROXY_CONTAINER`.
+
+| Routes | Upstream | Configuration |
+|---|---|---|
+| `/settings`, `/settings/*`, `/api/settings`, `/api/settings/*` | `http://edgeeye_settings:8081` | Require administrator authentication on all four routes. Overwrite `X-Forwarded-Host` and `X-Forwarded-Proto` with the public host (including any port) and scheme. |
+| Remaining dashboard and media routes | `http://mjpeg_streamer:8080` or existing data upstream | Set `X-EdgeEye-Settings: 1` for the dashboard link and disable response buffering for SSE and MJPEG. |
+
+Keep the settings service on the private Docker network. The standalone viewing
+port 8083 remains available and does not serve settings.
+
+### Apply settings
+
+Enter the MQTT broker and at least one ChirpStack device profile to enable
+reception. Virtual sessions also require access to the Gateway Bridge's raw
+uplink topics and a DevAddr prefix outside your network's NetID range.
+
+**Apply** updates uploads and storage for new work immediately. When connection
+settings change, the page asks for confirmation, checks the connections, and
+restarts the affected workers. If a check or startup fails, the previous
+connection settings remain in effect or are restored. Upload and storage
+changes stay active.
+Switching Redis leaves in-progress transfers and dashboard data in the previous
+Redis. The settings page remains available during reconnects.
+
+New installs need no `.env`. For upgrades, keep the existing `.env` during the
+first start so the service can import it. [.env.template](.env.template)
+documents the legacy inputs. The `settings-data` volume persists settings
+independently of Redis. Retain it when recreating containers.
+
+New Save folders are relative to the host's `./saved_images` directory. A blank
+default folder disables disk saves and `.` uses the root of that directory.
+Existing imported paths still use their original mounts, including the legacy
+`SAVE_DIR` mount. Keep that Compose mount (or provide an equivalent override)
+while an imported path is in use. New application overrides inherit the global
+URL, headers and folder where fields are omitted.
 
 ## Usage
 
@@ -225,6 +247,9 @@ docker run --rm --network none \
   --mount type=bind,source="$PWD",target=/workspace,readonly \
   --entrypoint python3 edgeeye_reassembler \
   -m unittest discover -s /workspace/tests -p 'test_*.py'
+docker run --rm --network none \
+  --mount type=bind,source="$PWD",target=/workspace,readonly \
+  --entrypoint node edgeeye_mjpeg_streamer /workspace/tests/test_settings.mjs
 
 # Use a dedicated disposable Redis; never point this check at production Redis.
 docker network create --internal edgeeye-orientation-test

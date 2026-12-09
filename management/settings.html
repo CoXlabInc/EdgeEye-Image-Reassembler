@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Settings · EdgeEye Image Reassembler</title>
+    <link rel="icon" href="/settings/favicon.ico">
+    <link rel="stylesheet" href="/settings/style.css">
+    <script src="/settings/app.js" defer></script>
+</head>
+<body>
+    <header class="topbar"><span>EdgeEye Image Reassembler</span><a href="/">Dashboard</a></header>
+    <main>
+        <div class="heading">
+            <h1>Settings</h1>
+            <p id="service-status" role="status">Loading service status…</p>
+        </div>
+        <p class="notice" id="message" role="status" hidden></p>
+        <form id="settings" hidden>
+            <nav aria-label="Settings sections">
+                <a href="#reception">Reception</a>
+                <a href="#upload">Uploads</a>
+                <a href="#storage">Storage</a>
+                <a href="#redis">Redis</a>
+            </nav>
+            <section id="reception">
+                <h2>Reception</h2>
+                <label>MQTT broker<input id="mqtt-url" placeholder="tcp://mosquitto:1883" required></label>
+                <div class="grid mqtt-credentials">
+                    <label>MQTT username<input id="mqtt-user" autocomplete="off"></label>
+                    <div>
+                        <label>MQTT password<input id="mqtt-password" type="password" autocomplete="new-password"></label>
+                        <label class="check option"><input id="clear-password" type="checkbox"> Clear saved password</label>
+                    </div>
+                </div>
+                <fieldset>
+                    <legend>ChirpStack device profiles</legend>
+                    <div id="profiles" class="rows"></div>
+                    <button type="button" id="add-profile">Add profile</button>
+                </fieldset>
+                <details>
+                    <summary>Multi-session settings</summary>
+                    <div class="grid">
+                        <label>Gateway Bridge topic prefixes<input id="gateway" required></label>
+                        <label>Virtual session DevAddr prefix<input id="devaddr" required></label>
+                    </div>
+                </details>
+            </section>
+            <section id="upload">
+                <h2>Uploads</h2>
+                <label>Default upload URL<input id="upload-url" placeholder="https://example.com/upload"></label>
+                <div class="checks upload-url-options">
+                    <label class="check"><input id="tls" type="checkbox"> Verify server certificates</label>
+                    <label class="check"><input id="clear-upload-url" type="checkbox"> Clear saved upload URL</label>
+                </div>
+                <fieldset>
+                    <legend id="upload-timing-label">Detection upload timing</legend>
+                    <select id="mode" class="upload-timing" aria-labelledby="upload-timing-label">
+                        <option value="1">With completed media</option>
+                        <option value="2">Early and with completed media</option>
+                        <option value="3">Early only</option>
+                    </select>
+                </fieldset>
+                <fieldset>
+                    <legend>Snap overlays</legend>
+                    <div class="checks">
+                        <label class="check"><input id="timestamp" type="checkbox"> Timestamp</label>
+                        <label class="check"><input id="bbox" type="checkbox"> Bounding boxes</label>
+                    </div>
+                    <div class="grid overlay-format">
+                        <label>Time zone<input id="timezone" placeholder="Asia/Seoul" required></label>
+                        <label>Locale<input id="locale" placeholder="en_US.UTF-8" required></label>
+                    </div>
+                </fieldset>
+                <fieldset>
+                    <legend>Default request headers</legend>
+                    <div id="headers" class="rows"></div>
+                    <button type="button" id="add-header">Add header</button>
+                </fieldset>
+                <fieldset>
+                    <legend>Application overrides</legend>
+                    <p class="help">Applications use the defaults for fields left blank.</p>
+                    <div id="apps" class="rows"></div>
+                    <button type="button" id="add-app">Add application</button>
+                </fieldset>
+            </section>
+            <section id="storage">
+                <h2>Storage</h2>
+                <label>Save folder<input id="save-dir" placeholder="Blank disables storage"></label>
+                <p class="help">Use a folder under saved_images. Enter a single dot to save directly in saved_images.</p>
+            </section>
+            <section id="redis">
+                <h2>Redis</h2>
+                <label>Redis URL<input id="redis-url" placeholder="redis://redis:6379"></label>
+            </section>
+            <div class="actions">
+                <strong id="pending"></strong>
+                <div class="buttons">
+                    <button type="button" id="reload">Reload</button>
+                    <button type="submit" class="primary" id="apply">Apply</button>
+                </div>
+            </div>
+        </form>
+    </main>
+    <template id="profile-row">
+        <div class="row profile">
+            <label>Device Profile ID<input data-id required></label>
+            <label>Extra sessions<select data-sessions><option>0</option><option>1</option><option>2</option></select></label>
+            <button type="button" data-remove>Remove</button>
+        </div>
+    </template>
+    <template id="header-row">
+        <div class="row header">
+            <label>Header name<input data-name required></label>
+            <label>Value<input type="password" data-value autocomplete="new-password"></label>
+            <button type="button" data-remove>Remove</button>
+        </div>
+    </template>
+    <template id="app-row">
+        <div class="app">
+            <div class="row application">
+                <label>Application ID<input data-id required></label>
+                <label>Upload URL<input data-url></label>
+                <label>Save folder<input data-folder></label>
+                <button type="button" data-remove>Remove application</button>
+            </div>
+            <div class="checks">
+                <label class="check option"><input type="checkbox" data-clear-url> Clear saved URL</label>
+                <label class="check"><input type="checkbox" data-custom-headers> Override request headers</label>
+            </div>
+            <div data-header-controls hidden>
+                <div data-headers class="rows"></div>
+                <button type="button" data-add-header>Add header</button>
+            </div>
+        </div>
+    </template>
+</body>
+</html>
