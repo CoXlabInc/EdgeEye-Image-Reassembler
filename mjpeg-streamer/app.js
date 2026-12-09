@@ -62,6 +62,19 @@ function getSaveDir(appId) {
 const boundaryID = "boundary_id";
 const HEX16_RE = /^[a-f0-9]{16}$/;
 
+// Fetch errors can echo the complete URL. Keep structured diagnostics and only
+// include fixed messages that cannot contain configuration values.
+const safeFetchMessages = new Set([
+    'fetch failed',
+    'bad port',
+    'unknown scheme',
+    'URL scheme must be a HTTP(S) scheme',
+    'redirect count exceeded',
+    'unexpected redirect',
+    'proxy authentication required',
+    'other side closed',
+]);
+
 // Primary Redis client for data fetching
 var redisClient = redis.createClient({
     url: redisUrl
@@ -211,6 +224,38 @@ function appendCaptureMetadata(data, meta, includeEarlyMetadata) {
     }
 }
 
+function describeFetchError(error) {
+    const { name, message, code, errno, syscall, hostname, address, port, socket, cause, errors } = error;
+    const details = { name, code, errno, syscall, hostname, address, port };
+    if (safeFetchMessages.has(message)) details.message = message;
+    if (socket) {
+        const { remoteAddress, remotePort, bytesWritten, bytesRead } = socket;
+        details.socket = { remoteAddress, remotePort, bytesWritten, bytesRead };
+    }
+    if (cause instanceof Error) details.cause = describeFetchError(cause);
+    if (Array.isArray(errors)) details.errors = errors.map(describeFetchError);
+    return details;
+}
+
+async function fetchUpload(device, kind, url, options) {
+    const started = performance.now();
+    try {
+        return await fetch(url, options);
+    } catch (error) {
+        const target = typeof url === 'string' && URL.canParse(url) ? new URL(url) : null;
+        const details = {
+            method: options.method,
+            origin: target?.origin,
+            elapsed_ms: Math.round(performance.now() - started),
+            error: describeFetchError(error),
+        };
+        if (!target) details.url_error = 'Invalid URL';
+        else if (target.username || target.password) details.url_error = 'URL contains credentials';
+        console.error(`[${device}] ${kind} upload fetch failed: ${JSON.stringify(details)}`);
+        return null;
+    }
+}
+
 async function postCaptureMetadata(device, meta) {
     const url = getUploadUrl(meta.app_id);
     if (!url) return;
@@ -228,7 +273,8 @@ async function postCaptureMetadata(device, meta) {
     const configuredHeaders = getUploadHeaders(meta.app_id);
     const headers = configuredHeaders ? JSON.parse(configuredHeaders) : {};
     headers['Content-Type'] = 'application/json';
-    const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    const resp = await fetchUpload(device, 'Early metadata', url, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (!resp) return;
     if (resp.ok) {
         console.log(`[${device}] Early metadata uploaded to ${url}`);
     } else {
@@ -292,7 +338,8 @@ async function postComposite(device, meta, senseTime, includeEarlyMetadata, over
 
     const url = getUploadUrl(appId);
     const headers = getUploadHeaders(appId) ? JSON.parse(getUploadHeaders(appId)) : {};
-    const resp = await fetch(url, { method: 'POST', headers, body: form });
+    const resp = await fetchUpload(device, 'Snap', url, { method: 'POST', headers, body: form });
+    if (!resp) return;
     if (resp.ok) {
         console.log(`[${device}] Composite uploaded to ${url}`);
     } else {
@@ -410,7 +457,8 @@ async function doUploadVideo(device, epoch) {
     appendTimestamp(form, device, senseTime);
     form.append('data', JSON.stringify(data));
     const headers = getUploadHeaders(meta.app_id) ? JSON.parse(getUploadHeaders(meta.app_id)) : {};
-    const resp = await fetch(url, { method: 'POST', headers, body: form });
+    const resp = await fetchUpload(device, 'Video', url, { method: 'POST', headers, body: form });
+    if (!resp) return;
     if (!resp.ok) console.error(`[${device}] Video upload failed (${resp.status}): ${await resp.text()}`);
     else console.log(`[${device}] Video uploaded to ${url}${thumbnail ? ' with thumbnail' : ''}`);
 }
