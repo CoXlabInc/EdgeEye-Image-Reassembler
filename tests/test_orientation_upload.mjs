@@ -16,7 +16,7 @@ const uploadServer = http.createServer(async (req, res) => {
         for await (const chunk of req) chunks.push(chunk);
         const body = Buffer.concat(chunks);
         if (req.headers['content-type'].startsWith('application/json')) {
-            uploads.push({ kind: 'det', ...JSON.parse(body.toString()) });
+            uploads.push({ kind: 'metadata', ...JSON.parse(body.toString()) });
         } else {
             const request = new Request('http://localhost/upload', { method: 'POST', headers: req.headers, body });
             const form = await request.formData();
@@ -89,28 +89,31 @@ try {
     while (!text.includes('data: ')) text += new TextDecoder().decode((await reader.read()).value);
     assert.match(text, /-36\.23°/);
     sseAbort.abort();
-    await client.publish(`EdgeEye:updated:${eui}`, 'det');
-    await until(() => uploads.length === 1, 'detection upload missing');
-    assert.equal(uploads[0].kind, 'det');
-    assert.deepEqual(uploads[0].data.orientation, orientation);
-    assert.equal(uploads[0].data.ext_triggered, true);
-    // Open a viewer so the existing image-completion subscriber handles upload.
+    // An active viewer must not duplicate the metadata upload.
     stream = http.get(`http://127.0.0.1:18080/${eui}`, response => response.resume());
     stream.on('error', () => {});
     await until(async () => {
         const reply = await client.sendCommand(['PUBSUB', 'NUMSUB', `EdgeEye:updated:${eui}`]);
         return Number(reply[1]) > 0;
     }, 'image viewer did not subscribe');
+    const publishMetadata = metadata => client.publish(`EdgeEye:updated:${eui}`,
+        'metadata:' + JSON.stringify({ app_id: 'test', sense_time: timestamp, ...metadata }));
+    await publishMetadata({ orientation, ext_triggered: true });
+    await until(() => uploads.length === 1, 'external trigger metadata upload missing');
+    assert.equal(uploads[0].kind, 'metadata');
+    assert.deepEqual(uploads[0].data.orientation, orientation);
+    assert.equal(uploads[0].data.ext_triggered, true);
+    assert.equal(uploads[0].data.det, undefined);
     const snapOrientation = { roll: 0, pitch: -1.25, heading: 359.99 };
     await client.set(`${base}:upload:ready`, JSON.stringify({ app_id: 'test', sense_time: timestamp,
-        system_voltage: 3.3, det, orientation: snapOrientation, ext_triggered: true, image_bytes: jpeg.length }));
+        system_voltage: 3.3, orientation: snapOrientation, ext_triggered: true, image_bytes: jpeg.length }));
     await client.publish(`EdgeEye:updated:${eui}`, 'updated');
     await until(() => uploads.length === 2, 'snap upload missing');
     assert.equal(uploads[1].kind, 'snap');
     assert.deepEqual(uploads[1].data.orientation, snapOrientation);
     assert.equal(uploads[1].data.system_voltage, 3.3);
-    assert.equal(uploads[1].data.ext_triggered, true);
-    assert.equal(uploads[1].data.det, undefined); // mode 3 omits DET, retains orientation
+    assert.equal(uploads[1].data.ext_triggered, undefined);
+    assert.equal(uploads[1].data.det, undefined);
     assert.equal(uploads[1].jpeg.width, 320);
     assert.equal(uploads[1].jpeg.height, 240);
     await client.del(`${base}:orientation`);
@@ -121,8 +124,6 @@ try {
     assert.equal(uploads[2].data.ext_triggered, false);
     const legacy = await (await fetch('http://127.0.0.1:18080/')).text();
     assert.equal((legacy.match(/<td class="angle"><span class="muted">&mdash;<\/span><\/td>/g) || []).length, 3);
-    // Close the viewer before checking DET count: the existing viewer and global
-    // subscriber both handle DET notifications while a viewer is connected.
     stream.destroy();
     stream = null;
     await until(async () => {
@@ -130,8 +131,7 @@ try {
         return Number(reply[1]) === 0;
     }, 'image viewer did not unsubscribe');
     // A normal DET must explicitly upload false, not omit it as a falsy value.
-    await client.set(`${base}:ext_triggered`, '0');
-    await client.publish(`EdgeEye:updated:${eui}`, 'det');
+    await publishMetadata({ det, ext_triggered: false });
     await until(() => uploads.length === 4, 'normal detection upload missing');
     assert.equal(uploads[3].data.ext_triggered, false);
     const video = execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=navy:s=64x64:r=5',
@@ -147,7 +147,7 @@ try {
         await until(() => uploads.length === before + 1, 'video upload missing');
         const result = uploads.at(-1);
         assert.equal(result.kind, 'video');
-        assert.equal(result.data.ext_triggered, triggered);
+        assert.equal(result.data.ext_triggered, triggered ? undefined : false);
         assert.deepEqual(result.video, video);
         assert.equal(result.jpeg.width, 64);
     }

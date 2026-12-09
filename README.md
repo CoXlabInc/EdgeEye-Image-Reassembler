@@ -54,7 +54,7 @@ the current transfer's sessions. Invalid reports do not release sessions.
    - `DEVICE_PROFILES`: Required. Comma-separated ChirpStack Device Profile IDs and extra session counts, e.g. `PROFILE_ID:0` for one single-session profile or `PROFILE_A:0,PROFILE_B:2` for multiple profiles. `0` uses a single session; `1` or `2` adds virtual sessions. Use dedicated EdgeEye profiles to avoid unrelated traffic. Empty configuration is rejected at startup.
    - `UPLOAD_URL`: (Optional) Remote HTTP endpoint for image uploads.
    - `UPLOAD_HEADERS`: (Optional) JSON string of HTTP headers for uploads (e.g., `{"X-API-Key": "your-token"}`).
-   - `DET_UPLOAD_MODE`: (Optional) How to upload object detection data. `1`=included with snap, `2`=det first then snap (default), `3`=det first then snap alone (without det).
+   - `DET_UPLOAD_MODE`: (Optional) When to upload object detections and external trigger events for Snap and Video. `1` is with media, `2` is early and with media (default), and `3` is early only.
    - `UPLOAD_OVERLAY`: (Optional) Comma-separated overlay types for the upload snap. `timestamp,bbox` (default) includes both; `timestamp` for timestamp only; `bbox` for bbox only; `none` for raw JPEG.
    - `SAVE_DIR`: (Optional) Directory name for saving completed images to disk. Host path: `./{SAVE_DIR}`, container path: `/data/{SAVE_DIR}`. Leave empty to disable.
    - `GATEWAY_TOPIC_PREFIX`: Gateway bridge MQTT topic prefix(es), comma-separated (default `kr920`).
@@ -143,8 +143,9 @@ adds no header bytes and does not change image, object-list or video offsets.
 The first accepted flag for each transfer is kept across retries; later fragments
 cannot change it. An unset bit means `false`, including for older devices.
 
-- Reassembly state and detection-only/Snap/Video upload `data` contain boolean
-  `ext_triggered`, explicitly including `false` for a normal capture.
+- Reassembly state stores boolean `ext_triggered`. A true flag follows
+  `DET_UPLOAD_MODE` even if there are no object detections. Upload requests for
+  normal captures still report `ext_triggered: false`.
 - `ImageToRtsp:{devEui}:ext_triggered` stores the current capture's `0`/`1` value,
   reset on a new transfer. `:ext_triggered:last` follows the last completed Snap,
   matching `image:last`. Video metadata stays scoped to its video ID.
@@ -184,7 +185,7 @@ Redis stores degree-valued JSON (`{"roll":-36.23,"pitch":4.35,"heading":89.74}`)
   for that transfer. Missing metadata is not carried over from an older image.
 
 The dashboard updates Roll/Pitch/Heading via its existing SSE device list.
-The same `orientation` object is included in detection-only and completed Snap
+The same `orientation` object is included in early metadata and completed Snap
 upload `data`, independently of detection upload mode and image overlays.
 
 ### MP4 uplink
@@ -200,19 +201,19 @@ If `UPLOAD_URL` is set, the system performs a `multipart/form-data` POST request
 - `_timestamp`: ISO 8601 timestamp string (UTC/local).
 - `data`: JSON string containing sensor data:
     - `system_voltage`: System voltage in Volts (typically present).
-    - `ext_triggered`: Boolean; `true` for an external-contact capture, `false` otherwise.
+    - `ext_triggered`: Boolean. External-contact captures include `true` with media in modes 1 and 2. Normal captures include `false`.
     - `transfer_sec`: Seconds from the first fragment of the image received to reassembly completion.
     - `image_bytes`: Size of the JPEG as sent by the camera, in bytes.
     - `bytes_per_sec`: Transfer rate, `image_bytes / transfer_sec`.
     - `det`: Object detection list (optional, mode-dependent).
     - `orientation`: Optional object with `roll`, `pitch`, `heading` in degrees; unavailable heading is `null`.
 
-MP4 uploads use the same endpoint, `deviceId`, `_timestamp`, and `data` fields, but replace `snap` with `video` (filename `video.mp4`, content type `video/mp4`). The data contains `ext_triggered` and `system_voltage`, `transfer_sec`, `video_bytes`, and `bytes_per_sec` when available, plus `det` according to `DET_UPLOAD_MODE`. Video bytes are not re-encoded or overlaid. The streamer also extracts the first frame with ffmpeg as a JPEG at the video's own resolution and sends it in the same request as `video_thumbnail` (filename `video_thumbnail.jpg`, content type `image/jpeg`), which IOTOWN shows as the video's thumbnail. If extraction fails, the video is uploaded without it. Thumbnails are not written to `SAVE_DIR`.
+MP4 uploads use the same endpoint, `deviceId`, `_timestamp`, and `data` fields, but replace `snap` with `video` (filename `video.mp4`, content type `video/mp4`). The data contains `system_voltage`, `transfer_sec`, `video_bytes`, and `bytes_per_sec` when available. `det` and `ext_triggered` follow the same rules as Snap. Video bytes are not re-encoded or overlaid. The streamer also extracts the first frame with ffmpeg as a JPEG at the video's own resolution and sends it in the same request as `video_thumbnail` (filename `video_thumbnail.jpg`, content type `image/jpeg`), which IOTOWN shows as the video's thumbnail. If extraction fails, the video is uploaded without it. Thumbnails are not written to `SAVE_DIR`.
 
 **`DET_UPLOAD_MODE` behavior (Snap and Video):**
-- **1**: Detection data is included in the `data` field of a single upload with `snap` or `video`.
-- **2** (default): Detection data is uploaded first (no `snap`). When reassembly completes, `snap` or `video` + detection data is uploaded again. Overlay applies only to Snap.
-- **3**: Detection data is uploaded first (no `snap`). When reassembly completes, `snap` or `video` without detection data is uploaded separately.
+- **1**: Object detections and `ext_triggered: true` are sent with the completed media.
+- **2** (default): Object detections or an external trigger cause one early JSON POST. If both are present, that POST includes both. The completed media request includes them again.
+- **3**: The same early JSON POST is sent. The completed media request omits `det` and `ext_triggered: true`.
 
 ## Validation
 

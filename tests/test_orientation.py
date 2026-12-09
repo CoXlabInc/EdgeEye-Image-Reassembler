@@ -48,6 +48,31 @@ class MemoryRedis:
     async def publish(self, channel, message):
         self.events.append((channel, message))
 
+    def pipeline(self):
+        return MemoryPipeline(self)
+
+
+class MemoryPipeline:
+    def __init__(self, redis):
+        self.redis = redis
+        self.commands = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    def set(self, key, value, **kwargs):
+        self.commands.append((self.redis.set, (key, value), kwargs))
+
+    def publish(self, channel, message):
+        self.commands.append((self.redis.publish, (channel, message), {}))
+
+    async def execute(self):
+        for command, args, kwargs in self.commands:
+            await command(*args, **kwargs)
+
 
 class OrientationTests(unittest.IsolatedAsyncioTestCase):
     EUI = '0123456789abcdef'
@@ -86,6 +111,11 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
     async def read_json(self, key):
         raw = await self.r.get(key)
         return json.loads(raw) if raw else None
+
+    def early_metadata(self):
+        return [json.loads(message.removeprefix('metadata:'))
+                for channel, message in self.r.events
+                if channel == f'EdgeEye:updated:{self.EUI}' and message.startswith('metadata:')]
 
     async def test_voltage_orientation_and_detection_combinations(self):
         obj = struct.pack('<HHHHBH', 1000, 2000, 3000, 4000, 7, 60000)
@@ -201,6 +231,13 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(state['det'][0]['class'], 7)
                         else:
                             self.assertEqual(await self.r.get(self.buffer_key()), self.jpeg[:200])
+                        early = self.early_metadata()
+                        self.assertEqual(len(early), int(triggered or detection))
+                        if early:
+                            self.assertIs(early[0]['ext_triggered'], triggered)
+                            self.assertEqual(early[0]['det'], state.get('det'))
+                            self.assertEqual(early[0]['orientation'], self.ANGLES)
+                        self.assertIsNone(await self.read_json(f'{self.BASE}:upload:ready'))
                         start = 0 if detection else 200
                         await self.fragment(2 | ext, start, self.jpeg[start:])
                         meta = await self.read_json(f'{self.BASE}:upload:ready')
@@ -226,6 +263,7 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
         await self.fragment(2, 200, self.jpeg[200:], epoch=self.EPOCH+1)
         self.assertIs((await self.read_json(f'{self.BASE}:upload:ready'))['ext_triggered'], False)
         self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered:last'), b'0')
+        self.assertEqual([meta['ext_triggered'] for meta in self.early_metadata()], [True])
 
     async def test_external_trigger_video_metadata_and_payload(self):
         video = b'\x00\x00\x00\x18ftypmp42' + bytes(range(128))
@@ -233,6 +271,11 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(triggered=triggered):
                 self.r = MemoryRedis()
                 await self.fragment(5 | (8 if triggered else 0), len(video), video[:20], voltage=True, port=6)
+                early = self.early_metadata()
+                self.assertEqual(len(early), int(triggered))
+                if early:
+                    self.assertIs(early[0]['ext_triggered'], True)
+                    self.assertIsNone(early[0]['det'])
                 # Keep the first flag even if subsequent/retransmitted flags differ.
                 await self.fragment(2 | (0 if triggered else 8), 20, video[20:], port=6)
                 key = f'{self.BASE}:video:{self.EPOCH}'

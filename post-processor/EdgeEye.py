@@ -453,12 +453,10 @@ class ImageReassembler:
                         'score': int.from_bytes(o[9:11], 'little') / 65535.0,
                     })
             state['det'] = det
-            state['meta'].append({'fCnt': msg['f_cnt'], 'ts': datetime.now(timezone.utc).isoformat()})
-            await r.set(state_key, json.dumps(state), ex=self.REASSEMBLY_TTL)
             await r.set(f"ImageToRtsp:{dev_eui}:det", json.dumps(det), ex=86400)
             await r.set(f"ImageToRtsp:{dev_eui}:sense_time", sense_time, ex=86400)
             await r.set(f"ImageToRtsp:{dev_eui}:app_id", app_id, ex=86400)
-            await r.publish(f"EdgeEye:updated:{dev_eui}", "det")
+            await self._save_fragment_state(r, state_key, state, msg, app_id, sense_time)
             print(f"[{dev_eui}:{sense_time}] Object detection: {obj_count} objects (Epoch: 0x{epoch:08X})")
             return
 
@@ -532,8 +530,7 @@ class ImageReassembler:
         per_session = state.setdefault('per_session', {})
         slot = f"s{session_index}"
         per_session[slot] = per_session.get(slot, 0) + 1
-        state['meta'].append({'fCnt': msg['f_cnt'], 'ts': datetime.now(timezone.utc).isoformat()})
-        await r.set(state_key, json.dumps(state), ex=self.REASSEMBLY_TTL)
+        await self._save_fragment_state(r, state_key, state, msg, app_id, sense_time)
 
         total = state['total_size']
         percent = (reassembled_offset / total * 100) if total > 0 else 0
@@ -555,6 +552,27 @@ class ImageReassembler:
         else:
             await self._finalize_image(r, dev_eui, app_id, epoch, sense_time, buffer_key,
                                        reassembled_offset, total, last_frag, completed_key, state_key, started_key, state)
+
+    async def _save_fragment_state(self, r, state_key, state, msg, app_id, sense_time):
+        state['meta'].append({'fCnt': msg['f_cnt'], 'ts': datetime.now(timezone.utc).isoformat()})
+        if state.get('metadata_notified') or not (state.get('det') or state.get('ext_triggered')):
+            await r.set(state_key, json.dumps(state), ex=self.REASSEMBLY_TTL)
+            return
+
+        # Carry this capture's metadata with the notification so a subsequent
+        # capture cannot replace it before the streamer handles the message.
+        metadata = {
+            'app_id': app_id,
+            'sense_time': sense_time,
+            'det': state.get('det'),
+            'orientation': state.get('orientation'),
+            'ext_triggered': state['ext_triggered'],
+        }
+        state['metadata_notified'] = True
+        async with r.pipeline() as pipe:
+            pipe.set(state_key, json.dumps(state), ex=self.REASSEMBLY_TTL)
+            pipe.publish(f"EdgeEye:updated:{msg['dev_eui']}", f"metadata:{json.dumps(metadata)}")
+            await pipe.execute()
 
     async def _start_sessions(self, r, prefix, dev_eui, app_id, epoch, num_sessions):
         """Create the virtual sessions for this image and hand them to the camera (fPort 5)."""

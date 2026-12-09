@@ -14,7 +14,7 @@ const server = http.createServer(async (req, res) => {
         for await (const chunk of req) chunks.push(chunk);
         const body = Buffer.concat(chunks);
         if (req.headers['content-type'].startsWith('application/json')) {
-            uploads.push({ kind: 'det', ...JSON.parse(body) });
+            uploads.push({ kind: 'metadata', ...JSON.parse(body) });
         } else {
             const request = new Request('http://localhost/', { method: 'POST', headers: req.headers, body });
             const form = await request.formData();
@@ -65,10 +65,13 @@ try {
         await until(async () => {
             try { return (await fetch('http://127.0.0.1:18082/')).ok; } catch { return false; }
         }, 'streamer failed to start');
-        await client.publish(`EdgeEye:updated:${eui}`, 'det');
+        const publishMetadata = metadata => client.publish(`EdgeEye:updated:${eui}`,
+            'metadata:' + JSON.stringify({ app_id: 'test', sense_time: time, ...metadata }));
+        await publishMetadata({ det, ext_triggered: true });
         if (mode > 1) {
-            await until(() => uploads.length === 1, 'DET-only upload missing');
+            await until(() => uploads.length === 1, 'early metadata upload missing');
             assert.deepEqual(uploads[0].data.det, det);
+            assert.equal(uploads[0].data.ext_triggered, true);
         }
         const key = `${base}:video:1794262684`;
         await client.set(key, video);
@@ -81,20 +84,27 @@ try {
         assert.equal(result.deviceId, eui);
         assert.deepEqual(result.video, video);
         assert.ok(result.thumbnail);
-        assert.equal(result.data.ext_triggered, true);
+        assert.equal(result.data.ext_triggered, mode === 3 ? undefined : true);
         assert.equal(result.data.system_voltage, 12);
         assert.deepEqual(result.data.det, mode === 3 ? undefined : det);
-        // Old global DET must not leak into a later video with no detections.
+        // A trigger alone follows the same mode, independent of stale Redis DET.
         const nextKey = `${base}:video:1794262685`;
         const before = uploads.length;
+        await publishMetadata({ ext_triggered: true });
+        if (mode > 1) {
+            await until(() => uploads.length === before + 1, 'external trigger metadata upload missing');
+            assert.equal(uploads.at(-1).kind, 'metadata');
+            assert.deepEqual(uploads.at(-1).data, { ext_triggered: true });
+        }
         await client.set(nextKey, video);
-        await client.set(`${nextKey}:upload:ready`, JSON.stringify({ app_id: 'test', sense_time: time }));
+        await client.set(`${nextKey}:upload:ready`, JSON.stringify({ app_id: 'test', sense_time: time, ext_triggered: true }));
         await client.publish(`EdgeEye:updated:${eui}`, 'video:1794262685');
-        await until(() => uploads.length === before + 1, 'video without DET missing');
-        assert.equal(uploads.at(-1).data.det, undefined);
+        await until(() => uploads.length === before + (mode === 1 ? 1 : 2), 'video without DET missing');
+        assert.equal(uploads.at(-1).kind, 'video');
+        assert.deepEqual(uploads.at(-1).data, mode === 3 ? {} : { ext_triggered: true });
         await stop();
     }
-    console.log('Video DET uploads passed: modes 1/2/3, early DET, intact MP4/thumbnail, and no stale detections');
+    console.log('Video metadata uploads passed: modes 1/2/3, DET and external triggers, intact MP4 and thumbnail');
 } finally {
     await stop();
     if (client.isOpen) await client.quit();

@@ -31,7 +31,7 @@ Configure `.env` from `.env.template`: `MQTT_URL` and `REDIS_URL` have Compose d
 | `ImageToRtsp:{devEui}:ext_triggered` / `:ext_triggered:last` | Current capture / last completed Snap external-trigger flag, string 0/1 |
 | `ImageToRtsp:{devEui}:upload:ready` | Upload trigger metadata (set by Python, consumed by Node.js via GETDEL) |
 | `ImageToRtsp:{devEui}:video:{id}` | Completed MP4 bytes; its `:upload:ready` key holds upload metadata |
-| `EdgeEye:updated:{devEui}` | Pub/Sub channel (reassembly done notification) |
+| `EdgeEye:updated:{devEui}` | Pub/Sub channel (`metadata:<JSON>` for early upload, `updated` for Snap progress/completion, `video:<id>` for completed MP4) |
 
 ## Ports
 
@@ -63,7 +63,7 @@ not carry orientation. See README for Docker regression checks.
 
 Frame type: first and last fragments use **CONFIRMED**; middle fragments use **UNCONFIRMED**.
 
-Bit `0x08` is `EXT_TRIGGERED`: the capture was initiated by an external contact. It adds no header bytes. Parse it on both FPort 1 and FPort 6 and preserve the first accepted flag per capture across retries. State and DET/Snap/Video upload metadata expose boolean `ext_triggered` (including false for an unset bit); Redis current/last keys store 0/1. Reset the current value for each new transfer and update `:last` with `image:last`. It is already allocated and must not be reused for orientation. No ambient-light bytes are parsed; legacy ALS payloads are unsupported.
+Bit `0x08` is `EXT_TRIGGERED`: the capture was initiated by an external contact. It adds no header bytes. Parse it on both FPort 1 and FPort 6 and preserve the first accepted flag per capture across retries. A true flag follows the same `DET_UPLOAD_MODE` rules as detections and can trigger the early JSON upload on its own. When both are present, publish one early metadata event per capture. Uploads for an unset bit still report `ext_triggered: false`. Redis current/last keys store 0/1. Reset the current value for each new transfer and update `:last` with `image:last`. It is already allocated and must not be reused for orientation. No ambient-light bytes are parsed; legacy ALS payloads are unsupported.
 
 ### Uplink — MP4 Fragment (FPORT 6)
 

@@ -21,7 +21,7 @@ program
     .option('-p --port <n>', 'port number (default 8080)', parseInt)
     .option('-u --upload-url <URL>', 'Upload URL for composed images')
     .option('-H --upload-headers <JSON>', 'JSON string of HTTP headers for upload')
-    .option('-M --det-upload-mode <n>', 'Det upload mode (1=with snap, 2=det first+with snap, 3=det first+snap alone)', parseInt)
+    .option('-M --det-upload-mode <n>', 'Detection and external trigger upload mode (1=with media, 2=early and with media, 3=early only)', parseInt)
     .option('-O --upload-overlay <items>', 'Upload snap overlay (comma-separated: timestamp,bbox,none)')
     .option('-s --save-dir <path>', 'Save directory for completed images (default empty = disabled)')
     .option('-v --version', 'show version')
@@ -76,17 +76,22 @@ try {
     process.exit(1);
 }
 
-// Global subscriber for det uploads (independent of MJPEG connections)
+// Uploads run independently of MJPEG viewers.
 const globalSub = redisClient.duplicate();
 await globalSub.connect();
 await globalSub.pSubscribe('EdgeEye:updated:*', async (message, channel) => {
     const device = channel.replace('EdgeEye:updated:', '');
-    if (message === "det") {
-        doUploadDet(device);
+    if (message.startsWith('metadata:')) {
+        if (detUploadMode < 2) return;
+        try {
+            await postCaptureMetadata(device, JSON.parse(message.slice('metadata:'.length)));
+        } catch (error) {
+            console.error(`[${device}] Early metadata upload failed: ${error.message}`);
+        }
     } else if (/^video:\d+$/.test(message)) {
         doUploadVideo(device, message.slice(6)).catch(e =>
             console.error(`[${device}] Video handling failed: ${e.message}`));
-    } else {
+    } else if (message === 'updated') {
         doUpload(device);
     }
 });
@@ -199,29 +204,36 @@ async function fetchAndSendImage(res, bufferKey, timestampKey, mjpeg, detKey) {
     return 0;
 }
 
-async function postDetOnly(device, meta, senseTime, appId) {
+function appendCaptureMetadata(data, meta, includeEarlyMetadata) {
+    if (includeEarlyMetadata && meta.det) data.det = meta.det;
+    if (typeof meta.ext_triggered === 'boolean' && (includeEarlyMetadata || !meta.ext_triggered)) {
+        data.ext_triggered = meta.ext_triggered;
+    }
+}
+
+async function postCaptureMetadata(device, meta) {
+    const url = getUploadUrl(meta.app_id);
+    if (!url) return;
     const body = { deviceId: device };
 
-    appendTimestamp(body, device, senseTime);
+    appendTimestamp(body, device, meta.sense_time);
 
     const dataPayload = {};
-    if (meta.system_voltage) dataPayload.system_voltage = meta.system_voltage;
     if (meta.orientation) dataPayload.orientation = meta.orientation;
-    if (typeof meta.ext_triggered === 'boolean') dataPayload.ext_triggered = meta.ext_triggered;
-    if (meta.det) dataPayload.det = meta.det;
+    appendCaptureMetadata(dataPayload, meta, true);
     body.data = dataPayload;
 
-    console.log(`[${device}] Det body: ${JSON.stringify(body)}`);
+    console.log(`[${device}] Early metadata body: ${JSON.stringify(body)}`);
 
-    const url = getUploadUrl(appId);
-    const headers = getUploadHeaders(appId) ? JSON.parse(getUploadHeaders(appId)) : {};
+    const configuredHeaders = getUploadHeaders(meta.app_id);
+    const headers = configuredHeaders ? JSON.parse(configuredHeaders) : {};
     headers['Content-Type'] = 'application/json';
     const resp = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
     if (resp.ok) {
-        console.log(`[${device}] Det uploaded to ${url}`);
+        console.log(`[${device}] Early metadata uploaded to ${url}`);
     } else {
         const text = await resp.text();
-        console.error(`[${device}] Det upload failed (${resp.status}): ${text}`);
+        console.error(`[${device}] Early metadata upload failed (${resp.status}): ${text}`);
     }
 }
 
@@ -246,7 +258,7 @@ function appendTimestamp(target, device, senseTime) {
     }
 }
 
-async function postComposite(device, meta, senseTime, includeDet, overlay) {
+async function postComposite(device, meta, senseTime, includeEarlyMetadata, overlay) {
     const [jpegBuffer, detRaw] = await Promise.all([
         redisClient.GET(redis.commandOptions({ returnBuffers: true }), `ImageToRtsp:${device}:image:last`),
         redisClient.GET(`ImageToRtsp:${device}:det:last`),
@@ -254,7 +266,7 @@ async function postComposite(device, meta, senseTime, includeDet, overlay) {
     if (!jpegBuffer) return;
 
     const appId = meta.app_id;
-    const detections = includeDet && overlay.bbox && detRaw ? JSON.parse(detRaw) : null;
+    const detections = includeEarlyMetadata && overlay.bbox && detRaw ? JSON.parse(detRaw) : null;
 
     const image = sharp(jpegBuffer, { failOn: 'none' });
     const metadata = await image.metadata();
@@ -266,11 +278,10 @@ async function postComposite(device, meta, senseTime, includeDet, overlay) {
     const dataPayload = {};
     if (meta.system_voltage) dataPayload.system_voltage = meta.system_voltage;
     if (meta.orientation) dataPayload.orientation = meta.orientation;
-    if (typeof meta.ext_triggered === 'boolean') dataPayload.ext_triggered = meta.ext_triggered;
     if (meta.transfer_sec) dataPayload.transfer_sec = meta.transfer_sec;
     if (meta.image_bytes) dataPayload.image_bytes = meta.image_bytes;
     if (meta.bytes_per_sec) dataPayload.bytes_per_sec = meta.bytes_per_sec;
-    if (includeDet && meta.det) dataPayload.det = meta.det;
+    appendCaptureMetadata(dataPayload, meta, includeEarlyMetadata);
 
     const form = new FormData();
     form.append('snap', new Blob([composed]), 'image.jpg');
@@ -288,28 +299,6 @@ async function postComposite(device, meta, senseTime, includeDet, overlay) {
         const text = await resp.text();
         console.error(`[${device}] Composite upload failed (${resp.status}): ${text}`);
     }
-}
-
-async function doUploadDet(device) {
-    if (detUploadMode < 2) return;
-    const [detRaw, appId, senseTime, orientationRaw, extTriggeredRaw] = await Promise.all([
-        redisClient.GET(`ImageToRtsp:${device}:det`),
-        redisClient.GET(`ImageToRtsp:${device}:app_id`),
-        redisClient.GET(`ImageToRtsp:${device}:sense_time`),
-        redisClient.GET(`ImageToRtsp:${device}:orientation`),
-        redisClient.GET(`ImageToRtsp:${device}:ext_triggered`),
-    ]);
-    if (!detRaw) return;
-    const det = JSON.parse(detRaw);
-    if (!det.length) return;
-    const url = getUploadUrl(appId);
-    if (!url) return;
-
-    const meta = {
-        det, app_id: appId, orientation: orientationRaw ? JSON.parse(orientationRaw) : null,
-        ext_triggered: extTriggeredRaw === null ? undefined : extTriggeredRaw === '1',
-    };
-    await postDetOnly(device, meta, senseTime || "Unknown", appId);
 }
 
 async function saveImages(device, senseTime, hasDet, appId) {
@@ -358,8 +347,7 @@ async function doUpload(device) {
     if (!getUploadUrl(appId)) return;
 
     try {
-        const includeDet = detUploadMode !== 3;
-        await postComposite(device, meta, senseTime, includeDet, uploadOverlay);
+        await postComposite(device, meta, senseTime, detUploadMode !== 3, uploadOverlay);
     } catch (e) {
         console.error(`[${device}] Upload error: ${e.message}`);
     }
@@ -410,10 +398,10 @@ async function doUploadVideo(device, epoch) {
     const url = getUploadUrl(meta.app_id);
     if (!url) return;
     const data = {};
-    for (const key of ['system_voltage', 'ext_triggered', 'transfer_sec', 'video_bytes', 'bytes_per_sec']) {
+    for (const key of ['system_voltage', 'transfer_sec', 'video_bytes', 'bytes_per_sec']) {
         if (meta[key] != null) data[key] = meta[key];
     }
-    if (detUploadMode !== 3 && meta.det) data.det = meta.det;
+    appendCaptureMetadata(data, meta, detUploadMode !== 3);
     const thumbnail = await makeVideoThumbnail(device, video);
     const form = new FormData();
     form.append('video', new Blob([video], { type: 'video/mp4' }), 'video.mp4');
@@ -674,9 +662,7 @@ var server = http.createServer(async (req, res) => {
             };
 
             await subscriber.subscribe(updateChannel, async (message) => {
-                if (message === "det") {
-                    doUploadDet(device);
-                } else if (message === "updated") {
+                if (message === "updated") {
                     const size = await fetchAndSendImage(res, bufferKey, timestampKey, true, detKey);
                     if (size) console.log(`[${device}] Updated frame sent: ${size} bytes`);
                     resetHeartbeat();
