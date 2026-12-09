@@ -49,9 +49,13 @@ async function readBody(req) {
     }
 }
 
+function requireRevision(state, revision) {
+    if (revision !== state.revision) throw error(409, 'Settings changed. Reload the form and try again.');
+}
+
 function requireCurrent(state, revision) {
     if (activeJob(state.job)) throw error(409, 'A connection change is already being applied.');
-    if (revision !== state.revision) throw error(409, 'Settings changed. Reload the form and try again.');
+    requireRevision(state, revision);
 }
 
 function updateDraft(state, body) {
@@ -77,6 +81,19 @@ const server = http.createServer(async (req, res) => {
             return res.writeHead(200, { 'Content-Type': type }).end(body);
         }
         if (route === '/api/settings' && req.method === 'GET') return response(res, 200, view());
+        if (route === '/api/settings/header-value' && req.method === 'POST') {
+            const { revision, name, appId } = await readBody(req);
+            const state = read('settings');
+            requireRevision(state, revision);
+            if (typeof name !== 'string' || !name || (appId !== undefined && typeof appId !== 'string')) {
+                throw error(400, 'Provide a saved header name and, for an override, its application ID.');
+            }
+            const headers = appId === undefined ? state.upload.headers
+                : state.upload.apps.find(app => app.id === appId)?.headers;
+            const header = headers?.find(header => header.name.toLowerCase() === name.toLowerCase());
+            if (!header) throw error(404, 'Saved header not found.');
+            return response(res, 200, { value: header.value });
+        }
         if (route === '/api/settings' && req.method === 'PUT') {
             const body = await readBody(req);
             const state = read('settings');

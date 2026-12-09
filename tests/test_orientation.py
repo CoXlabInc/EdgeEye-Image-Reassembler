@@ -225,6 +225,8 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
                         await self.fragment(flags, len(self.jpeg), obj if detection else self.jpeg[:200], voltage=voltage)
                         state = await self.read_json(self.state_key())
                         self.assertIs(state['ext_triggered'], triggered)
+                        self.assertEqual(state['app_id'], 'test')
+                        self.assertEqual(state['f_port'], 1)
                         self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered'), b'1' if triggered else b'0')
                         self.assertEqual(state['received'], 0 if detection else 200)
                         if detection:
@@ -240,7 +242,12 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(await self.read_json(f'{self.BASE}:upload:ready'))
                         start = 0 if detection else 200
                         await self.fragment(2 | ext, start, self.jpeg[start:])
-                        meta = await self.read_json(f'{self.BASE}:upload:ready')
+                        meta = json.loads(await self.r.getdel(f'{self.BASE}:upload:ready'))
+                        snapshot = await self.read_json(f'{self.BASE}:metadata:snap')
+                        self.assertEqual(snapshot, {
+                            **meta, 'reassembly_id': self.EPOCH, 'f_port': 1,
+                            'per_session': {'s0': 1 if detection else 2}, 'fragments_received': 2,
+                        })
                         self.assertIs(meta['ext_triggered'], triggered)
                         self.assertEqual(meta['orientation'], self.ANGLES)
                         self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered:last'), b'1' if triggered else b'0')
@@ -271,6 +278,11 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(triggered=triggered):
                 self.r = MemoryRedis()
                 await self.fragment(5 | (8 if triggered else 0), len(video), video[:20], voltage=True, port=6)
+                state = await self.read_json(self.state_key())
+                self.assertEqual(state['f_port'], 6)
+                self.assertEqual(state['reassembled_bytes'], 20)
+                self.assertEqual(await self.r.get(f'{self.BASE}:sense_time:video'), state['sense_time'].encode())
+                self.assertIsNone(await self.r.get(f'{self.BASE}:sense_time'))
                 early = self.early_metadata()
                 self.assertEqual(len(early), int(triggered))
                 if early:
@@ -280,7 +292,12 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
                 await self.fragment(2 | (0 if triggered else 8), 20, video[20:], port=6)
                 key = f'{self.BASE}:video:{self.EPOCH}'
                 self.assertEqual(await self.r.get(key), video)
-                self.assertIs((await self.read_json(f'{key}:upload:ready'))['ext_triggered'], triggered)
+                meta = json.loads(await self.r.getdel(f'{key}:upload:ready'))
+                self.assertIs(meta['ext_triggered'], triggered)
+                self.assertEqual(await self.read_json(f'{self.BASE}:metadata:video'), {
+                    **meta, 'reassembly_id': self.EPOCH, 'f_port': 6,
+                    'per_session': {'s0': 2}, 'fragments_received': 2,
+                })
                 self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered'), b'1' if triggered else b'0')
                 self.assertFalse(await self.r.exists(f'{self.BASE}:ext_triggered:last'))
 

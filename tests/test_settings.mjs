@@ -14,7 +14,8 @@ const env = {
     ...process.env, MQTT_URL: 'tcp://broker:1883', MQTT_USER: 'user', MQTT_PASS: 'old-mqtt-password',
     REDIS_URL: 'redis://:old-redis-password@redis:6379', DEVICE_PROFILES: '',
     UPLOAD_HEADERS: '{"X-API-Key":"old-header-token"}', UPLOAD_URL: 'https://example.com/upload?token=old-url-token',
-    UPLOAD_TLS_VERIFY: 'true', SAVE_DIR: '/data/existing', APP_UPLOAD: '{}', LANG: 'en_US.UTF-8', TZ: 'UTC',
+    UPLOAD_TLS_VERIFY: 'true', SAVE_DIR: '/data/existing', LANG: 'en_US.UTF-8', TZ: 'UTC',
+    APP_UPLOAD: '{"app-one":{"headers":{"X-API-Key":"old-app-header-token"}},"app-inherits":{}}',
 };
 
 let server;
@@ -45,8 +46,11 @@ async function api(suffix = '', method = 'GET', body, origin = base) {
     const reply = await fetch(base + '/api/settings' + suffix, method === 'GET' ? {} : {
         method, headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify(body),
     });
-    return { status: reply.status, data: await reply.json() };
+    return { status: reply.status, data: await reply.json(), cacheControl: reply.headers.get('cache-control') };
 }
+const uploadEdit = upload => ({
+    ...upload, url: undefined, apps: upload.apps.map(app => ({ ...app, url: undefined })),
+});
 const phase = match => waitFor(async () => {
     const result = await api().catch(error => {
         if (error.cause?.code === 'ECONNREFUSED') return null;
@@ -73,24 +77,37 @@ try {
     assert.equal(initial.upload.url.hidden, true);
     assert.equal(initial.draft.redisUrl.hidden, true);
     assert.equal(initial.draft.mqttPasswordSet, true);
-    assert.doesNotMatch(JSON.stringify(initial), /old-(?:mqtt|redis|header|url)-/);
+    assert.doesNotMatch(JSON.stringify(initial), /old-(?:mqtt|redis|header|url|app)-/);
     assert.match(await (await fetch(base + '/settings')).text(), /ChirpStack device profiles/);
     assert.equal((await api('/apply', 'POST', { revision: initial.revision }, 'http://other.example')).status, 403);
+    const header = { revision: initial.revision, name: 'x-api-key' };
+    const globalValue = await api('/header-value', 'POST', header);
+    assert.equal(globalValue.status, 200);
+    assert.equal(globalValue.cacheControl, 'no-store');
+    assert.deepEqual(globalValue.data, { value: 'old-header-token' });
+    const overrideValue = await api('/header-value', 'POST', { ...header, appId: 'app-one' });
+    assert.equal(overrideValue.status, 200);
+    assert.deepEqual(overrideValue.data, { value: 'old-app-header-token' });
+    assert.equal((await api('/header-value', 'POST', { ...header, appId: 'app-inherits' })).status, 404);
+    assert.equal((await api('/header-value', 'POST', header, 'http://other.example')).status, 403);
+    assert.equal((await api('/header-value')).status, 404);
+    assert.equal(read('settings').revision, initial.revision);
 
     const before = read('settings');
     const immediate = await api('/apply', 'POST', {
         revision: initial.revision,
-        upload: { ...initial.upload, url: undefined, tlsVerify: false },
+        upload: { ...uploadEdit(initial.upload), tlsVerify: false },
         connection: { ...initial.draft, redisUrl: undefined },
     });
     assert.equal(immediate.status, 200);
     assert.equal(immediate.data.job, null);
     assert.equal(immediate.data.upload.tlsVerify, false);
     assert.deepEqual(read('settings').generations, before.generations);
+    assert.equal((await api('/header-value', 'POST', header)).status, 409);
 
     const patch = {
         revision: immediate.data.revision,
-        upload: { ...immediate.data.upload, url: undefined, mode: 3 },
+        upload: { ...uploadEdit(immediate.data.upload), mode: 3 },
         connection: { ...initial.draft, redisUrl: undefined, mqttUrl: 'mqtt://new-broker:1883',
             profiles: [{ id: 'test-profile', sessions: 2 }] },
     };
@@ -123,7 +140,7 @@ try {
 
     const draft = await api('', 'PUT', {
         revision: applied.revision,
-        upload: { ...applied.upload, url: undefined },
+        upload: uploadEdit(applied.upload),
         connection: { ...applied.draft, redisUrl: 'redis://other-redis:6379' },
     });
     assert.equal(draft.data.changingRedis, true);
@@ -147,8 +164,8 @@ try {
     assert.equal(restored.upload.tlsVerify, false);
     assert.equal(restored.pending, true);
     assert.equal((await fs.stat(path.join(directory, 'settings.json'))).mode & 0o777, 0o600);
-    assert.doesNotMatch(logs, /old-(?:mqtt|redis|header|url)-/);
-    console.log('Settings API: legacy import, masks, single apply, revisions, validation, worker apply, persisted rollback');
+    assert.doesNotMatch(logs, /old-(?:mqtt|redis|header|url|app)-/);
+    console.log('Settings API: legacy import, masks, individual header reveal, single apply, revisions, validation, worker apply, persisted rollback');
 } finally {
     await stop();
     await fs.rm(directory, { recursive: true, force: true });

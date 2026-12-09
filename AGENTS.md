@@ -32,7 +32,9 @@ Set MQTT, profiles and uploads through `/settings`. Use the SSH tunnel or the au
 | `ImageToRtsp:{devEui}:ext_triggered` / `:ext_triggered:last` | Current capture / last completed Snap external-trigger flag, string 0/1 |
 | `ImageToRtsp:{devEui}:upload:ready` | Upload trigger metadata (set by Python, consumed by Node.js via GETDEL) |
 | `ImageToRtsp:{devEui}:video:{id}` | Completed MP4 bytes; its `:upload:ready` key holds upload metadata |
-| `EdgeEye:updated:{devEui}` | Pub/Sub channel (`metadata:<JSON>` for early upload, `updated` for Snap progress/completion, `video:<id>` for completed MP4) |
+| `ImageToRtsp:{devEui}:metadata:snap` / `:metadata:video` | Last completed capture metadata per media type, separate from upload consumption |
+| `ImageToRtsp:{devEui}:sense_time:video` | Latest video capture time for dashboard discovery |
+| `EdgeEye:updated:{devEui}` | Pub/Sub channel (`metadata:<JSON>` for early upload, `updated` for Snap progress/completion, `progress` for Video progress, `video:<id>` for completed MP4) |
 
 ## Ports
 
@@ -58,8 +60,8 @@ Orientation is consumed before detections/JPEG and never advances JPEG offsets.
 Stored/uploaded JSON uses degrees under `orientation`; core-provided Snap averages
 are not averaged again. Preserve the first accepted orientation on retries, clear
 current metadata for new transfers, and update `orientation:last` with `image:last`.
-The dashboard shows Roll/Pitch/Heading (— when unavailable). Uploads include these
-fields in both DET-only and Snap data regardless of detection mode. FPort 6 does
+The dashboard's metadata dialog shows the orientation JSON. Uploads include these
+fields in both early metadata and Snap data regardless of detection mode. FPort 6 does
 not carry orientation. See README for Docker regression checks.
 
 Frame type: first and last fragments use **CONFIRMED**; middle fragments use **UNCONFIRMED**.

@@ -489,7 +489,8 @@ class ImageReassembler:
                     })
             state['det'] = det
             await r.set(f"ImageToRtsp:{dev_eui}:det", json.dumps(det), ex=86400)
-            await r.set(f"ImageToRtsp:{dev_eui}:sense_time", sense_time, ex=86400)
+            if not is_video:
+                await r.set(f"ImageToRtsp:{dev_eui}:sense_time", sense_time, ex=86400)
             await r.set(f"ImageToRtsp:{dev_eui}:app_id", app_id, ex=86400)
             await self._save_fragment_state(r, state_key, state, msg, app_id, sense_time)
             print(f"[{dev_eui}:{sense_time}] Object detection: {obj_count} objects (Epoch: 0x{epoch:08X})")
@@ -562,6 +563,7 @@ class ImageReassembler:
             await r.delete(gap_pending_key)
 
         state['received'] = new_offset_next
+        state['reassembled_bytes'] = reassembled_offset
         per_session = state.setdefault('per_session', {})
         slot = f"s{session_index}"
         per_session[slot] = per_session.get(slot, 0) + 1
@@ -584,11 +586,16 @@ class ImageReassembler:
             if total and reassembled_offset >= total:
                 await self._finalize_video(r, dev_eui, app_id, epoch, sense_time, buffer_key,
                                            total, completed_key, state_key, started_key, state)
+            else:
+                await r.publish(f"EdgeEye:updated:{dev_eui}", "progress")
         else:
             await self._finalize_image(r, dev_eui, app_id, epoch, sense_time, buffer_key,
                                        reassembled_offset, total, last_frag, completed_key, state_key, started_key, state)
 
     async def _save_fragment_state(self, r, state_key, state, msg, app_id, sense_time):
+        if msg['f_port'] == 6 and 'sense_time' not in state:
+            await r.set(f"ImageToRtsp:{msg['dev_eui']}:sense_time:video", sense_time, ex=self.REASSEMBLY_TTL)
+        state.update(app_id=app_id, f_port=msg['f_port'], sense_time=sense_time)
         state['meta'].append({'fCnt': msg['f_cnt'], 'ts': datetime.now(timezone.utc).isoformat()})
         if state.get('metadata_notified') or not (state.get('det') or state.get('ext_triggered')):
             await r.set(state_key, json.dumps(state), ex=self.REASSEMBLY_TTL)
@@ -608,6 +615,16 @@ class ImageReassembler:
             pipe.set(state_key, json.dumps(state), ex=self.REASSEMBLY_TTL)
             pipe.publish(f"EdgeEye:updated:{msg['dev_eui']}", f"metadata:{json.dumps(metadata)}")
             await pipe.execute()
+
+    async def _save_completed_metadata(self, r, dev_eui, epoch, state, kind, metadata):
+        snapshot = {
+            **metadata,
+            'reassembly_id': epoch,
+            'f_port': 1 if kind == 'snap' else 6,
+            'per_session': state.get('per_session', {}),
+            'fragments_received': len(state['meta']),
+        }
+        await r.set(f"ImageToRtsp:{dev_eui}:metadata:{kind}", json.dumps(snapshot), ex=self.REASSEMBLY_TTL)
 
     async def _start_sessions(self, r, prefix, dev_eui, app_id, epoch, num_sessions):
         """Create the virtual sessions for this image and hand them to the camera (fPort 5)."""
@@ -759,11 +776,6 @@ class ImageReassembler:
                     await r.set(f"{rtsp_base}:orientation:last", json.dumps(state['orientation']), ex=86400)
                 else:
                     await r.delete(f"{rtsp_base}:orientation:last")
-                await r.set(completed_key, 1, ex=86400)
-                await self._send_downlink(app_id, dev_eui, 4, epoch.to_bytes(5, 'little'))
-                await r.delete(buffer_key)
-                await r.delete(state_key)
-                
                 # Notify Node.js streamer to perform composite + upload
                 upload_meta = {
                     'app_id': app_id,
@@ -776,6 +788,11 @@ class ImageReassembler:
                     'image_bytes': total_size,
                     'bytes_per_sec': bytes_per_sec,
                 }
+                await self._save_completed_metadata(r, dev_eui, epoch, state, 'snap', upload_meta)
+                await r.set(completed_key, 1, ex=86400)
+                await self._send_downlink(app_id, dev_eui, 4, epoch.to_bytes(5, 'little'))
+                await r.delete(buffer_key)
+                await r.delete(state_key)
                 await r.set(f"{rtsp_base}:upload:ready", json.dumps(upload_meta), ex=300)
                 
         except Exception as e:
@@ -816,6 +833,8 @@ class ImageReassembler:
         }
         await r.set(video_key, video, ex=86400)
         await r.set(meta_key, json.dumps(meta), ex=86400)
+        await self._save_completed_metadata(r, dev_eui, epoch, state, 'video', meta)
+        await r.set(f"ImageToRtsp:{dev_eui}:sense_time:video", sense_time, ex=self.REASSEMBLY_TTL)
         await r.set(completed_key, 1, ex=86400)
         if self.sessions is not None:
             await self.sessions.release(r, dev_eui)

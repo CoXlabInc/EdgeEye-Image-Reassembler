@@ -112,7 +112,12 @@
     <template id="header-row">
         <div class="row header">
             <label>Header name<input data-name required></label>
-            <label>Value<input type="password" data-value autocomplete="new-password"></label>
+            <div class="header-value">
+                <label>Value<input type="password" data-value autocomplete="new-password"></label>
+                <button type="button" class="header-eye" data-reveal aria-label="Show header value" title="Show header value">
+                    <span class="eye-icon" aria-hidden="true"></span>
+                </button>
+            </div>
             <button type="button" data-remove>Remove</button>
         </div>
     </template>

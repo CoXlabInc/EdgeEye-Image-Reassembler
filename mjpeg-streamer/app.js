@@ -510,42 +510,77 @@ async function doUploadVideo(device, epoch) {
     else console.log(`[${device}] Video uploaded${thumbnail ? ' with thumbnail' : ''}`);
 }
 
+function readJson(value) {
+    if (!value) return null;
+    try {
+        return JSON.parse(value);
+    } catch {
+        return null;
+    }
+}
+
+function legacyCapture([sense_time, det, orientation, extTriggered]) {
+    if ([sense_time, det, orientation, extTriggered].every(value => value === null)) return null;
+    return {
+        sense_time, det: readJson(det), orientation: readJson(orientation),
+        ext_triggered: extTriggered === null ? null : extTriggered === '1',
+    };
+}
+
+async function getDeviceMetadata(device) {
+    const base = `ImageToRtsp:${device}`;
+    const fields = ['metadata:snap', 'metadata:video', 'sense_time', 'det', 'orientation', 'ext_triggered',
+        'sense_time:last', 'det:last', 'orientation:last', 'ext_triggered:last'];
+    const [epoch, snap, video, ...legacy] = await redisClient.mGet([
+        `PP:EdgeEye:active_epoch:${device}`, ...fields.map(field => `${base}:${field}`),
+    ]);
+    const state = epoch && readJson(await redisClient.get(`PP:EdgeEye:state:${device}:${epoch}`));
+    const lastSnap = readJson(snap) || legacyCapture(legacy.slice(4));
+    const lastVideo = readJson(video);
+    const current = state ? {
+        reassembly_id: Number(epoch), f_port: state.f_port ?? null,
+        app_id: state.app_id ?? null, sense_time: state.sense_time ?? null,
+        system_voltage: state.system_voltage ?? null, ext_triggered: state.ext_triggered ?? null,
+        orientation: state.orientation ?? null, det: state.det ?? null,
+        total_size: state.total_size, received: state.received,
+        reassembled_bytes: state.reassembled_bytes ?? null, per_session: state.per_session ?? {},
+        fragments_received: state.meta?.length ?? 0,
+    } : (snap || video ? null : legacyCapture(legacy.slice(0, 4)));
+    if (!current && !lastSnap && !lastVideo) return null;
+    return { dev_eui: device, current, last_snap: lastSnap, last_video: lastVideo };
+}
+
 async function gatherDeviceData() {
     const deviceSet = new Set();
     let cursor = 0;
     do {
-        const reply = await redisClient.SCAN(cursor, { MATCH: 'ImageToRtsp:*:sense_time', TYPE: 'string' });
+        const reply = await redisClient.SCAN(cursor, { MATCH: 'ImageToRtsp:*:sense_time*', TYPE: 'string' });
         cursor = reply.cursor;
         for (const key of reply.keys) {
-            const m = key.match(/^ImageToRtsp:([a-f0-9]+):sense_time$/);
+            const m = key.match(/^ImageToRtsp:([a-f0-9]{16}):sense_time(?::video)?$/);
             if (m) deviceSet.add(m[1]);
         }
     } while (cursor !== 0);
 
     const rows = (await Promise.all([...deviceSet].map(async (devEui) => {
-        const [senseTime, hasImage, hasLast, activeEpoch, orientationRaw] = await Promise.all([
+        const [snapTime, videoTime, hasImage, hasLast, activeEpoch] = await Promise.all([
             redisClient.GET(`ImageToRtsp:${devEui}:sense_time`),
+            redisClient.GET(`ImageToRtsp:${devEui}:sense_time:video`),
             redisClient.EXISTS(`ImageToRtsp:${devEui}:image`),
             redisClient.EXISTS(`ImageToRtsp:${devEui}:image:last`),
             redisClient.GET(`PP:EdgeEye:active_epoch:${devEui}`),
-            redisClient.GET(`ImageToRtsp:${devEui}:orientation`),
         ]);
 
         let progress = null;
         if (activeEpoch) {
-            const stateRaw = await redisClient.GET(`PP:EdgeEye:state:${devEui}:${activeEpoch}`);
-            if (stateRaw) {
-                try {
-                    const st = JSON.parse(stateRaw);
-                    if (st.total_size > 0) progress = Math.min(100, Math.round((st.received / st.total_size) * 100));
-                } catch (_) {}
+            const state = readJson(await redisClient.GET(`PP:EdgeEye:state:${devEui}:${activeEpoch}`));
+            if (state?.total_size > 0) {
+                const received = state.reassembled_bytes ?? state.received;
+                progress = Math.min(100, Math.round((received / state.total_size) * 100));
             }
         }
-        let orientation = null;
-        if (orientationRaw) {
-            try { orientation = JSON.parse(orientationRaw); } catch (_) {}
-        }
-        return { devEui, senseTime, hasImage: !!hasImage, hasLast: !!hasLast, progress, orientation };
+        const senseTime = (videoTime || '') > (snapTime || '') ? videoTime : snapTime;
+        return { devEui, senseTime, hasImage: !!hasImage, hasLast: !!hasLast, progress };
     }))).sort((a, b) => (b.senseTime || '').localeCompare(a.senseTime || ''));
     return rows;
 }
@@ -562,7 +597,6 @@ async function handleRoot(res, showSettings) {
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:20px;background:#fafafa}
 h1{color:#333;font-weight:500}
 .table-scroll{overflow-x:auto}
-.angle{font-variant-numeric:tabular-nums;white-space:nowrap}
 table{border-collapse:collapse;width:100%;max-width:1200px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.1);border-radius:4px}
 th,td{text-align:left;padding:10px 14px;border-bottom:1px solid #eee}
 th{background:#f5f5f5;font-weight:600;color:#555}
@@ -574,13 +608,21 @@ tr:hover{background:#f9f9f9}
 .muted{color:#bbb}
 a{color:#1976d2;text-decoration:none;margin-right:8px}
 a:hover{text-decoration:underline}
+.actions{white-space:nowrap}
+.metadata-button,.dialog-close{font:inherit;cursor:pointer;color:#1976d2;background:white;border:1px solid #ccd9e3;border-radius:5px;padding:4px 9px}
+.metadata-button:hover,.dialog-close:hover{background:#edf5fc}
 .overlay{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.85);z-index:1000}
 .overlay img{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);max-width:95vw;max-height:95vh;border-radius:4px;box-shadow:0 4px 20px rgba(0,0,0,.5)}
 .overlay .close{position:absolute;top:16px;right:24px;color:#fff;font-size:36px;cursor:pointer;line-height:1;font-weight:bold}
+#metadata-popup{box-sizing:border-box;width:min(44rem,calc(100% - 32px));max-height:85vh;border:1px solid #d7dfe7;border-radius:10px;padding:18px}
+#metadata-popup::backdrop{background:rgba(0,0,0,.55)}
+.metadata-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.metadata-heading h2{font-size:1.1rem;margin:0;overflow-wrap:anywhere}
+#metadata-json{max-height:65vh;overflow:auto;padding:12px;margin:14px 0 0;border-radius:6px;background:#f4f6f8;color:#233747;font-size:.9rem}
 </style></head><body>
 <h1>EdgeEye Image Reassembler</h1>
 ${showSettings ? '<nav><a href="/settings">Settings</a></nav>' : ''}
-<div class="table-scroll"><table id="devices"><thead><tr><th>DevEUI</th><th>Last Activity</th><th>Reassembly</th><th>Roll</th><th>Pitch</th><th>Heading</th><th>View</th></tr></thead><tbody>`;
+<div class="table-scroll"><table id="devices"><thead><tr><th>DevEUI</th><th>Last Activity</th><th>Reassembly</th><th>View</th></tr></thead><tbody>`;
 
     html += buildRows(rows, esc);
 
@@ -591,6 +633,14 @@ ${showSettings ? '<nav><a href="/settings">Settings</a></nav>' : ''}
   <img id="popupImg" src="" alt="">
 </div>
 
+<dialog id="metadata-popup" aria-labelledby="metadata-title">
+  <div class="metadata-heading">
+    <h2 id="metadata-title">Metadata</h2>
+    <form method="dialog"><button type="submit" class="dialog-close">Close</button></form>
+  </div>
+  <pre id="metadata-json" aria-live="polite"></pre>
+</dialog>
+
 <script>
 function showPopup(url){
   document.getElementById('popupImg').src=url;
@@ -599,6 +649,28 @@ function showPopup(url){
 function closePopup(){
   document.getElementById('popupImg').src='';
   document.getElementById('popup').style.display='none';
+}
+const metadataPopup = document.getElementById('metadata-popup');
+let metadataRequest;
+metadataPopup.addEventListener('close', () => {
+  if (!metadataPopup.open) metadataRequest?.abort();
+});
+async function showMetadata(device) {
+  metadataRequest?.abort();
+  const request = new AbortController();
+  metadataRequest = request;
+  const output = document.getElementById('metadata-json');
+  document.getElementById('metadata-title').textContent = 'Metadata · ' + device;
+  output.textContent = 'Loading metadata…';
+  if (!metadataPopup.open) metadataPopup.showModal();
+  try {
+    const response = await fetch('/' + device + '/metadata', { signal: request.signal });
+    if (!response.ok) throw new Error(response.status === 404 ? 'No metadata available.' : 'Could not load metadata.');
+    const data = await response.json();
+    if (!request.signal.aborted) output.textContent = JSON.stringify(data, null, 2);
+  } catch (error) {
+    if (!request.signal.aborted) output.textContent = error.message;
+  }
 }
 (function(){
 var es=new EventSource('/stream');
@@ -619,24 +691,20 @@ es.onerror=function(){var t=setTimeout(function(){es.close()},3e4)};
 // Reusable row builder — used by both SSR and SSE
 function buildRows(rows, esc) {
     if (rows.length === 0) {
-        return '<tr><td colspan="7" style="text-align:center;color:#999;padding:24px">No devices found</td></tr>';
+        return '<tr><td colspan="4" style="text-align:center;color:#999;padding:24px">No devices found</td></tr>';
     }
     let html = '';
     for (const r of rows) {
-        const angle = key => Number.isFinite(r.orientation?.[key])
-            ? r.orientation[key].toFixed(2) + '°'
-            : '<span class="muted">&mdash;</span>';
         const pct = r.progress !== null
             ? '<div class="progress-bar"><div class="progress-fill" style="width:' + r.progress + '%"></div></div> ' + r.progress + '%'
             : '<span class="muted">&mdash;</span>';
         const ts = r.senseTime ? esc(r.senseTime) : '<span class="muted">&mdash;</span>';
+        const live = r.hasImage ? `<a href="#" onclick="showPopup(this.dataset.url)" data-url="/${r.devEui}">Live</a>` : '';
+        const last = r.hasLast ? `<a href="#" onclick="showPopup(this.dataset.url)" data-url="/${r.devEui}/last">Last</a>` : '';
         html += '<tr>\n<td class="eui">' + r.devEui + '</td>\n' +
             '<td>' + ts + '</td>\n' +
             '<td>' + pct + '</td>\n' +
-            '<td class="angle">' + angle('roll') + '</td>\n' +
-            '<td class="angle">' + angle('pitch') + '</td>\n' +
-            '<td class="angle">' + angle('heading') + '</td>\n' +
-            '<td><a href="#" onclick="showPopup(this.dataset.url)" data-url="/' + r.devEui + '">Live</a><a href="#" onclick="showPopup(this.dataset.url)" data-url="/' + r.devEui + '/last">Last</a></td>\n' +
+            `<td class="actions">${live}${last}<button type="button" class="metadata-button" onclick="showMetadata(this.dataset.device)" data-device="${r.devEui}">Metadata</button></td>\n` +
             '</tr>';
     }
     return html;
@@ -707,6 +775,22 @@ var server = http.createServer(async (req, res) => {
         if (!HEX16_RE.test(device)) {
             res.statusCode = 400;
             res.end('Invalid device EUI');
+            return;
+        }
+        if (path.length === 2 && path[1] === 'metadata') {
+            if (req.method !== 'GET') {
+                res.writeHead(405, { Allow: 'GET' }).end('Method Not Allowed');
+                return;
+            }
+            try {
+                const metadata = await getDeviceMetadata(device);
+                res.writeHead(metadata ? 200 : 404, {
+                    'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+                }).end(JSON.stringify(metadata || { error: 'No metadata available.' }));
+            } catch (error) {
+                console.error(`[${device}] Metadata lookup failed: ${error.code || error.name}`);
+                res.writeHead(503).end('Metadata unavailable');
+            }
             return;
         }
         const exists = await redisClient.EXISTS(`ImageToRtsp:${device}:image`);

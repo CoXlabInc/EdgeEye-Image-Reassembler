@@ -78,16 +78,34 @@ try {
         try { return (await fetch('http://127.0.0.1:18080/')).ok; } catch { return false; }
     }, 'streamer did not start');
     const html = await (await fetch('http://127.0.0.1:18080/')).text();
-    assert.match(html, /<th>Roll<\/th><th>Pitch<\/th><th>Heading<\/th>/);
-    assert.match(html, /<td class="angle">-36\.23°<\/td>/);
-    assert.match(html, /<td class="angle">0\.00°<\/td>/);
-    assert.match(html, /<td class="angle"><span class="muted">&mdash;<\/span><\/td>/);
+    assert.doesNotMatch(html, /<th>(Roll|Pitch|Heading)<\/th>/);
+    assert.match(html, /data-device="0123456789abcdef">Metadata<\/button>/);
+    const metadataUrl = `http://127.0.0.1:18080/${eui}/metadata`;
+    const legacyMetadata = await (await fetch(metadataUrl)).json();
+    assert.deepEqual(legacyMetadata.current.orientation, orientation);
+    assert.deepEqual(legacyMetadata.current.det, det);
+    assert.deepEqual(legacyMetadata.last_snap.orientation, orientation);
+    assert.equal(legacyMetadata.last_video, null);
+    assert.equal((await fetch(metadataUrl, { method: 'POST' })).status, 405);
+    assert.equal((await fetch('http://127.0.0.1:18080/fedcba9876543210/metadata')).status, 404);
+    const epoch = 1794262684;
+    await client.set(`PP:EdgeEye:active_epoch:${eui}`, String(epoch));
+    await client.set(`PP:EdgeEye:state:${eui}:${epoch}`, JSON.stringify({
+        app_id: 'test', f_port: 1, sense_time: timestamp, system_voltage: 3.3,
+        orientation, det, ext_triggered: true, received: 400, reassembled_bytes: 300,
+        total_size: jpeg.length, per_session: { s0: 1 }, meta: [{}],
+    }));
+    const inProgress = await (await fetch(metadataUrl)).json();
+    assert.equal(inProgress.current.system_voltage, 3.3);
+    assert.equal(inProgress.current.reassembled_bytes, 300);
+    assert.deepEqual(inProgress.current.per_session, { s0: 1 });
     const sseAbort = new AbortController();
     const sse = await fetch('http://127.0.0.1:18080/stream', { signal: sseAbort.signal });
     const reader = sse.body.getReader();
     let text = '';
     while (!text.includes('data: ')) text += new TextDecoder().decode((await reader.read()).value);
-    assert.match(text, /-36\.23°/);
+    assert.match(text, /Metadata/);
+    assert.doesNotMatch(text, /-36\.23°/);
     sseAbort.abort();
     // An active viewer must not duplicate the metadata upload.
     stream = http.get(`http://127.0.0.1:18080/${eui}`, response => response.resume());
@@ -105,8 +123,12 @@ try {
     assert.equal(uploads[0].data.ext_triggered, true);
     assert.equal(uploads[0].data.det, undefined);
     const snapOrientation = { roll: 0, pitch: -1.25, heading: 359.99 };
-    await client.set(`${base}:upload:ready`, JSON.stringify({ app_id: 'test', sense_time: timestamp,
-        system_voltage: 3.3, orientation: snapOrientation, ext_triggered: true, image_bytes: jpeg.length }));
+    const snap = { app_id: 'test', sense_time: timestamp, system_voltage: 3.3, orientation: snapOrientation,
+        ext_triggered: true, image_bytes: jpeg.length, transfer_sec: 1.2, bytes_per_sec: 200 };
+    await client.set(`${base}:upload:ready`, JSON.stringify(snap));
+    const snapSnapshot = { ...snap, reassembly_id: epoch, f_port: 1 };
+    await client.set(`${base}:metadata:snap`, JSON.stringify(snapSnapshot));
+    await client.del(`PP:EdgeEye:state:${eui}:${epoch}`);
     await client.publish(`EdgeEye:updated:${eui}`, 'updated');
     await until(() => uploads.length === 2, 'snap upload missing');
     assert.equal(uploads[1].kind, 'snap');
@@ -116,14 +138,16 @@ try {
     assert.equal(uploads[1].data.det, undefined);
     assert.equal(uploads[1].jpeg.width, 320);
     assert.equal(uploads[1].jpeg.height, 240);
+    assert.equal(await client.exists(`${base}:upload:ready`), 0);
+    const afterUpload = await (await fetch(metadataUrl)).json();
+    assert.equal(afterUpload.current, null);
+    assert.deepEqual(afterUpload.last_snap, snapSnapshot);
     await client.del(`${base}:orientation`);
     await client.set(`${base}:upload:ready`, JSON.stringify({ app_id: 'test', sense_time: timestamp, orientation: null, ext_triggered: false }));
     await client.publish(`EdgeEye:updated:${eui}`, 'updated');
     await until(() => uploads.length === 3, 'legacy snap upload missing');
     assert.equal(uploads[2].data.orientation, undefined);
     assert.equal(uploads[2].data.ext_triggered, false);
-    const legacy = await (await fetch('http://127.0.0.1:18080/')).text();
-    assert.equal((legacy.match(/<td class="angle"><span class="muted">&mdash;<\/span><\/td>/g) || []).length, 3);
     stream.destroy();
     stream = null;
     await until(async () => {
@@ -151,7 +175,18 @@ try {
         assert.deepEqual(result.video, video);
         assert.equal(result.jpeg.width, 64);
     }
-    console.log('Orientation dashboard/SSE and external-trigger true/false DET/Snap/Video uploads passed');
+    const videoOnly = 'fedcba9876543210';
+    const videoSnapshot = { f_port: 6, reassembly_id: epoch, sense_time: timestamp, ext_triggered: false,
+        app_id: 'test', system_voltage: 3.3, video_bytes: video.length, det };
+    await client.set(`ImageToRtsp:${videoOnly}:sense_time:video`, timestamp);
+    await client.set(`ImageToRtsp:${videoOnly}:metadata:video`, JSON.stringify(videoSnapshot));
+    const videoMetadata = await (await fetch(`http://127.0.0.1:18080/${videoOnly}/metadata`)).json();
+    assert.deepEqual(videoMetadata.last_video, videoSnapshot);
+    assert.equal(videoMetadata.last_snap, null);
+    const dashboard = await (await fetch('http://127.0.0.1:18080/')).text();
+    assert.match(dashboard, /data-device="fedcba9876543210">Metadata<\/button>/);
+    assert.doesNotMatch(dashboard, /data-url="\/fedcba9876543210/);
+    console.log('Dashboard/SSE metadata and external-trigger true/false DET/Snap/Video uploads passed');
 } finally {
     stream?.destroy();
     if (app && app.exitCode === null) {

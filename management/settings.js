@@ -77,16 +77,65 @@ function addProfile({ id = '', sessions = 0 } = {}) {
     item.querySelector('[data-sessions]').value = String(sessions);
 }
 
-function addHeader(parent, saved) {
+function addHeader(parent, saved, app) {
     const item = row('header-row', parent);
     const name = item.querySelector('[data-name]');
     const value = item.querySelector('[data-value]');
+    const reveal = item.querySelector('[data-reveal]');
+    let showingSaved = false;
     name.value = saved?.name || '';
     if (saved) {
         value.placeholder = 'Saved value';
         value.dataset.saved = saved.name;
     }
-    value.oninput = () => { value.dataset.edited = 'true'; };
+    function matchesSaved() {
+        return saved && !value.dataset.edited && name.value.trim().toLowerCase() === saved.name.toLowerCase() &&
+            (!app || app.input.value.trim() === app.id);
+    }
+    function setVisible(visible) {
+        if (!visible && showingSaved) {
+            value.value = '';
+            showingSaved = false;
+        }
+        value.type = visible ? 'text' : 'password';
+        value.placeholder = !visible && matchesSaved() ? 'Saved value' : '';
+        reveal.dataset.visible = String(visible);
+        const label = visible ? 'Hide header value' : 'Show header value';
+        reveal.setAttribute('aria-label', label);
+        reveal.title = label;
+    }
+
+    value.oninput = () => {
+        value.dataset.edited = 'true';
+        showingSaved = false;
+    };
+    name.oninput = () => {
+        if (!matchesSaved() && showingSaved) setVisible(false);
+    };
+    reveal.onclick = async () => {
+        if (value.type === 'text') {
+            setVisible(false);
+            return;
+        }
+        if (matchesSaved()) {
+            const requestedRevision = revision;
+            reveal.disabled = true;
+            try {
+                const result = await request('/api/settings/header-value', 'POST', {
+                    revision: requestedRevision, name: saved.name, appId: app?.id,
+                });
+                if (!item.isConnected || revision !== requestedRevision || value.disabled || !matchesSaved()) return;
+                value.value = result.value;
+                showingSaved = true;
+            } catch (error) {
+                if (item.isConnected) notice(error.message, true);
+                return;
+            } finally {
+                reveal.disabled = false;
+            }
+        }
+        setVisible(true);
+    };
 }
 
 function readHeaders(parent) {
@@ -100,18 +149,24 @@ function readHeaders(parent) {
 
 function addApp(saved) {
     const item = row('app-row', $('apps'));
-    item.querySelector('[data-id]').value = saved?.id || '';
+    const id = item.querySelector('[data-id]');
+    id.value = saved?.id || '';
     item.querySelector('[data-folder]').value = saved?.saveDir || '';
     writeUrl(item.querySelector('[data-url]'), saved?.url, item.querySelector('[data-clear-url]'));
     const custom = item.querySelector('[data-custom-headers]');
     custom.checked = Array.isArray(saved?.headers);
     const controls = item.querySelector('[data-header-controls]');
     const headers = item.querySelector('[data-headers]');
-    for (const header of saved?.headers || []) addHeader(headers, header);
+    for (const header of saved?.headers || []) addHeader(headers, header, { id: saved.id, input: id });
+    function maskHeaders() {
+        for (const button of headers.querySelectorAll('[data-reveal][data-visible="true"]')) button.click();
+    }
     function renderHeaders() {
+        if (!custom.checked) maskHeaders();
         controls.hidden = !custom.checked;
         controls.querySelectorAll('input').forEach(input => { input.disabled = !custom.checked; });
     }
+    id.oninput = maskHeaders;
     custom.onchange = renderHeaders;
     item.querySelector('[data-add-header]').onclick = () => { addHeader(headers); edited(); };
     renderHeaders();

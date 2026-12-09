@@ -98,30 +98,29 @@ Existing imported paths still use their original mounts, including the legacy
 `SAVE_DIR` mount. Keep that Compose mount (or provide an equivalent override)
 while an imported path is in use. New application overrides inherit the global
 URL, headers and folder where fields are omitted.
+Use the eye icon next to a header's **Value** to show or hide it.
 
 ## Usage
 
 ### HTTP API
-
-MJPEG streamer is built on raw `http.createServer` and handles all HTTP methods (GET, POST, etc.) the same way.
 
 | Endpoint | Description |
 |---|---|---|
 | `GET /` | Device dashboard with live device list, progress, and in-page popup viewer |
 | `GET /{devEui}` | Live reassembly image streaming / snapshot |
 | `GET /{devEui}/last` | Last completed image streaming / snapshot |
+| `GET /{devEui}/metadata` | JSON metadata for the current transfer and the last completed Snap and Video |
 
 **Device Dashboard:**
 
-The root endpoint (`/`) displays all known devices with their status in a table. Clicking **Live** or **Last** opens a dark overlay popup for MJPEG streaming directly on the page.
+The root endpoint (`/`) lists devices with image or video activity. **Live** or **Last** opens the MJPEG viewer. **Metadata** opens a JSON dialog with the current transfer, last Snap and last Video records. Available fields include capture time, application ID, voltage, external-trigger status, detections, orientation, and transfer statistics. Legacy captures show the fields still available in Redis.
 
 | Column | Description |
 |---|---|
 | DevEUI | 16-character hex device identifier |
 | Last Activity | Most recent sensor timestamp |
-| Reassembly | Progress bar showing image reassembly completion (%) |
-| Roll / Pitch / Heading | Current Snap orientation in degrees, two decimals; unavailable values show — |
-| View | Links to live stream and last completed image |
+| Reassembly | Reassembly progress for the current transfer |
+| View | Available image viewers and the metadata dialog |
 
 **Query Parameters (device endpoints):**
 
@@ -206,7 +205,7 @@ Redis stores degree-valued JSON (`{"roll":-36.23,"pitch":4.35,"heading":89.74}`)
 - `PP:EdgeEye:state:{devEui}:{id}` and image `:upload:ready` retain `orientation`
   for that transfer. Missing metadata is not carried over from an older image.
 
-The dashboard updates Roll/Pitch/Heading via its existing SSE device list.
+The dashboard's metadata dialog shows the `orientation` values in degrees.
 The same `orientation` object is included in early metadata and completed Snap
 upload `data`, independently of detection upload mode and image overlays.
 
