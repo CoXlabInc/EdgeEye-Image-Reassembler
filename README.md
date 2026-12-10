@@ -157,12 +157,16 @@ If `SAVE_DIR` is set, completed images are automatically saved to disk when reas
 
 Completed MP4 files are saved unchanged as `{SAVE_DIR}/{devEui}_{timestamp}_{reassembly_id}.mp4`. Saving works independently of `UPLOAD_URL`.
 
-### External-trigger capture (FPorts 1 and 6, flag 0x08)
+### Capture metadata (FPorts 1 and 6, flag 0x20)
 
-`0x08` marks a capture initiated by an external contact (`EXT_TRIGGERED`). It
-adds no header bytes and does not change image, object-list or video offsets.
-The first accepted flag for each transfer is kept across retries; later fragments
-cannot change it. An unset bit means `false`, including for older devices.
+The first `FLAG_OBJDET` fragment carries one capture-flags byte followed by zero
+or more 11-byte detection entries. The payload begins after the optional system
+voltage and orientation fields. Capture-flags bit 0 (`0x01`) marks an external
+trigger. When there are no detection entries, an external capture sends only
+that byte. The first media data starts at offset 0. The receiver waits for the
+first fragment before publishing capture metadata and keeps the first accepted
+`ext_triggered` value across retries. Deploy the receiver before the MCU that
+sends this format.
 
 - Reassembly state stores boolean `ext_triggered`. A true flag follows
   `DET_UPLOAD_MODE` even if there are no object detections. Upload requests for
@@ -175,11 +179,8 @@ cannot change it. An unset bit means `false`, including for older devices.
 
 ### Snap orientation (FPort 1, flag 0x40)
 
-Flag `0x08` is already assigned to `EXT_TRIGGERED` (external-contact capture),
-with no extra header bytes. Orientation uses the separate flag `0x40`.
-
 The first image fragment may include six orientation bytes after the optional
-system voltage and before the object list or JPEG data: Roll (int16 LE), Pitch
+system voltage and before the `OBJDET` payload or JPEG data: Roll (int16 LE), Pitch
 (int16 LE), Heading (uint16 LE), all in 0.01° units. Header length is
 `9 + (SYSV ? 2 : 0) + (ORIENTATION ? 6 : 0)`. Only image/detection payload bytes
 advance the respective parser; orientation bytes never advance JPEG offsets.
@@ -211,7 +212,7 @@ upload `data`, independently of detection upload mode and image overlays.
 
 ### MP4 uplink
 
-FPort 6 carries a complete MP4 file using the same 9-byte fragment header and optional 2-byte system voltage as the FPort 1 JPEG protocol. The first fragment carries the total size; subsequent fragments carry the byte offset. The size is limited to 16,777,215 bytes. FPort 4 handles missing ranges and completion acknowledgements for both formats. A device must use a unique timestamp-based reassembly ID for each transfer and send one image or video at a time. FPort 6 accepts a first `FLAG_OBJDET` fragment with the same 11-byte object entries as Snap. Detection bytes never count toward MP4 offsets; the first MP4 data starts at offset 0. Detection metadata is kept with that video transfer and included in upload `data.det` in modes 1/2; mode 3 sends DET first and omits it from the video upload. Flag bit `0x08` indicates external-contact capture (`EXT_TRIGGERED`); it adds no header bytes and is retained as boolean `ext_triggered` in reassembly/upload metadata. No ambient-light bytes are consumed; legacy ALS payloads are unsupported. Videos are not displayed in the MJPEG stream.
+FPort 6 carries a complete MP4 file using the same 9-byte fragment header and optional 2-byte system voltage as the FPort 1 JPEG protocol. The first fragment carries the total size; subsequent fragments carry the byte offset. The size is limited to 16,777,215 bytes. FPort 4 handles missing ranges and completion acknowledgements for both formats. A device must use a unique timestamp-based reassembly ID for each transfer and send one image or video at a time. FPort 6 accepts the same first-fragment `OBJDET` payload as Snap, with capture flags followed by 11-byte detection entries. The first MP4 data starts at offset 0. The receiver keeps `ext_triggered` and `det` with the video transfer for the configured upload mode. Videos are not displayed in the MJPEG stream.
 
 ### Automatic Upload
 If `UPLOAD_URL` is set, the system performs a `multipart/form-data` POST request when reassembly is complete. The uploaded `snap` is a composed JPEG with timestamp overlay (and bbox overlay if available).

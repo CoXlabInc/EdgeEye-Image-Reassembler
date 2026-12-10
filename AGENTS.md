@@ -50,7 +50,7 @@ Header (9/11 bytes, plus 6 when ORIENTATION is present), followed by object dete
 
 | Offset | Size | Field | Description |
 |---|---|---|---|---|
-| 0 | 1 | **Flags** | Bitmask: `0x01`=first frag, `0x02`=last frag, `0x04`=sysv present, `0x08`=externally triggered, `0x10`=multi-uplink active, `0x20`=object detection payload, `0x40`=orientation |
+| 0 | 1 | **Flags** | Bitmask: `0x01`=first frag, `0x02`=last frag, `0x04`=sysv present, `0x10`=multi-uplink active, `0x20`=capture metadata payload, `0x40`=orientation |
 | 1–5 | 5 | **Reassembly ID** | `tv_sec & 0xFFFFFFFFFF` (LE) |
 | 6–8 | 3 | **Offset / Size** | First frag = total size; subsequent = data offset (LE) |
 | 9–10 | 2 | **System Voltage** | mV (LE). Only if FLAG_SYSV (0x04) |
@@ -66,7 +66,7 @@ not carry orientation. See README for Docker regression checks.
 
 Frame type: first and last fragments use **CONFIRMED**; middle fragments use **UNCONFIRMED**.
 
-Bit `0x08` is `EXT_TRIGGERED`: the capture was initiated by an external contact. It adds no header bytes. Parse it on both FPort 1 and FPort 6 and preserve the first accepted flag per capture across retries. A true flag follows the same `DET_UPLOAD_MODE` rules as detections and can trigger the early JSON upload on its own. When both are present, publish one early metadata event per capture. Uploads for an unset bit still report `ext_triggered: false`. Redis current/last keys store 0/1. Reset the current value for each new transfer and update `:last` with `image:last`. It is already allocated and must not be reused for orientation. No ambient-light bytes are parsed; legacy ALS payloads are unsupported.
+Capture-flags bit `0x01` in the first `OBJDET` payload marks an external trigger. Parse it on both FPort 1 and FPort 6 and preserve the first accepted value across retries. A true flag follows the same `DET_UPLOAD_MODE` rules as detections and can trigger the early JSON upload on its own. When both are present, publish one early metadata event per capture. Uploads for normal captures report `ext_triggered: false`. Redis current/last keys store 0/1. Reset the current value for each new transfer and update `:last` with `image:last`.
 
 ### Uplink — MP4 Fragment (FPORT 6)
 
@@ -74,7 +74,7 @@ The same header and retransmission protocol applies to a single complete MP4 fil
 
 ### Uplink — Object Detection (FPORT 1 or 6, FLAG_OBJDET)
 
-When `FLAG_OBJDET` (0x20) is set (first fragment only), the payload contains object detection data instead of image data. Each object is 11 bytes:
+When `FLAG_OBJDET` (0x20) is set on the first fragment, the payload starts with a capture-flags byte after the optional voltage and orientation. It can be followed by zero or more detection entries. Each entry is 11 bytes:
 
 | Offset | Size | Field | Description |
 |---|---|---|---|

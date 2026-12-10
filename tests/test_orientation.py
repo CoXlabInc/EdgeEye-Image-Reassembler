@@ -125,7 +125,7 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
                     with self.subTest(voltage=voltage, orientation=orientation, detection=detection):
                         self.r = MemoryRedis()
                         flags = 1 | (4 if voltage else 0) | (0x40 if orientation else 0) | (0x20 if detection else 0)
-                        data = obj if detection else self.jpeg[:200]
+                        data = b'\x00' + obj if detection else self.jpeg[:200]
                         await self.fragment(flags, len(self.jpeg), data, voltage=voltage)
                         state = await self.read_json(self.state_key())
                         self.assertEqual(state['received'], 0 if detection else 200)
@@ -181,9 +181,9 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_detection_first_retry_preserves_progress_and_measurement(self):
         obj = struct.pack('<HHHHBH', 1000, 2000, 3000, 4000, 7, 60000)
-        await self.fragment(0x61, len(self.jpeg), obj)
+        await self.fragment(0x61, len(self.jpeg), b'\x00' + obj)
         await self.fragment(0, 0, self.jpeg[:200])
-        await self.fragment(0x61, len(self.jpeg), obj, angles=(100, 200, 300))
+        await self.fragment(0x61, len(self.jpeg), b'\x00' + obj, angles=(100, 200, 300))
         state = await self.read_json(self.state_key())
         self.assertEqual(state['received'], 200)
         self.assertEqual(state['orientation'], self.ANGLES)
@@ -192,7 +192,7 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.read_json(f'{self.BASE}:upload:ready'))['orientation'], self.ANGLES)
         # A late retry after completion cannot overwrite the next photo's data.
         await self.fragment(0x41, len(self.jpeg), self.jpeg[:200], epoch=self.EPOCH+1, angles=(0, 0, 0))
-        await self.fragment(0x61, len(self.jpeg), obj)
+        await self.fragment(0x61, len(self.jpeg), b'\x00' + obj)
         self.assertEqual(await self.read_json(f'{self.BASE}:orientation'), {'roll': 0.0, 'pitch': 0.0, 'heading': 0.0})
 
     async def test_legacy_image_clears_previous_orientation(self):
@@ -220,33 +220,38 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
                 for detection in (False, True):
                     with self.subTest(triggered=triggered, voltage=voltage, detection=detection):
                         self.r = MemoryRedis()
-                        ext = 8 if triggered else 0
-                        flags = 0x41 | ext | (4 if voltage else 0) | (0x20 if detection else 0)
-                        await self.fragment(flags, len(self.jpeg), obj if detection else self.jpeg[:200], voltage=voltage)
+                        metadata = triggered or detection
+                        flags = 0x41 | (4 if voltage else 0) | (0x20 if metadata else 0)
+                        data = self.jpeg[:200]
+                        if metadata:
+                            data = bytes([triggered]) + (obj if detection else b'')
+                        await self.fragment(flags, len(self.jpeg), data, voltage=voltage)
                         state = await self.read_json(self.state_key())
                         self.assertIs(state['ext_triggered'], triggered)
                         self.assertEqual(state['app_id'], 'test')
                         self.assertEqual(state['f_port'], 1)
                         self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered'), b'1' if triggered else b'0')
-                        self.assertEqual(state['received'], 0 if detection else 200)
+                        self.assertEqual(state['received'], 0 if metadata else 200)
                         if detection:
                             self.assertEqual(state['det'][0]['class'], 7)
+                        if metadata:
+                            self.assertFalse(await self.r.exists(self.buffer_key()))
                         else:
                             self.assertEqual(await self.r.get(self.buffer_key()), self.jpeg[:200])
                         early = self.early_metadata()
-                        self.assertEqual(len(early), int(triggered or detection))
+                        self.assertEqual(len(early), int(metadata))
                         if early:
                             self.assertIs(early[0]['ext_triggered'], triggered)
                             self.assertEqual(early[0]['det'], state.get('det'))
                             self.assertEqual(early[0]['orientation'], self.ANGLES)
                         self.assertIsNone(await self.read_json(f'{self.BASE}:upload:ready'))
-                        start = 0 if detection else 200
-                        await self.fragment(2 | ext, start, self.jpeg[start:])
+                        start = 0 if metadata else 200
+                        await self.fragment(2, start, self.jpeg[start:])
                         meta = json.loads(await self.r.getdel(f'{self.BASE}:upload:ready'))
                         snapshot = await self.read_json(f'{self.BASE}:metadata:snap')
                         self.assertEqual(snapshot, {
                             **meta, 'reassembly_id': self.EPOCH, 'f_port': 1,
-                            'per_session': {'s0': 1 if detection else 2}, 'fragments_received': 2,
+                            'per_session': {'s0': 1 if metadata else 2}, 'fragments_received': 2,
                         })
                         self.assertIs(meta['ext_triggered'], triggered)
                         self.assertEqual(meta['orientation'], self.ANGLES)
@@ -254,8 +259,8 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(Image.open(io.BytesIO(await self.r.get(f'{self.BASE}:image:last'))).size, (32, 32))
 
     async def test_external_trigger_survives_retries_and_resets_on_next_snap(self):
-        await self.fragment(9, len(self.jpeg), self.jpeg[:200])
-        # Retried first and middle fragments cannot replace the accepted flag.
+        await self.fragment(0x21, len(self.jpeg), b'\x01')
+        # Retried first and middle fragments leave the accepted flag intact.
         await self.fragment(1, len(self.jpeg), self.jpeg[:200])
         await self.fragment(0, 200, self.jpeg[200:300])
         self.assertIs((await self.read_json(self.state_key()))['ext_triggered'], True)
@@ -265,7 +270,7 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered'), b'0')
         self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered:last'), b'1')
         # A completed old image's retry must not re-mark the new image.
-        await self.fragment(9, len(self.jpeg), self.jpeg[:200])
+        await self.fragment(0x21, len(self.jpeg), b'\x01')
         self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered'), b'0')
         await self.fragment(2, 200, self.jpeg[200:], epoch=self.EPOCH+1)
         self.assertIs((await self.read_json(f'{self.BASE}:upload:ready'))['ext_triggered'], False)
@@ -277,10 +282,11 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
         for triggered in (False, True):
             with self.subTest(triggered=triggered):
                 self.r = MemoryRedis()
-                await self.fragment(5 | (8 if triggered else 0), len(video), video[:20], voltage=True, port=6)
+                await self.fragment(0x25 if triggered else 5, len(video),
+                                    b'\x01' if triggered else video[:20], voltage=True, port=6)
                 state = await self.read_json(self.state_key())
                 self.assertEqual(state['f_port'], 6)
-                self.assertEqual(state['reassembled_bytes'], 20)
+                self.assertEqual(state['received'], 0 if triggered else 20)
                 self.assertEqual(await self.r.get(f'{self.BASE}:sense_time:video'), state['sense_time'].encode())
                 self.assertIsNone(await self.r.get(f'{self.BASE}:sense_time'))
                 early = self.early_metadata()
@@ -288,25 +294,36 @@ class OrientationTests(unittest.IsolatedAsyncioTestCase):
                 if early:
                     self.assertIs(early[0]['ext_triggered'], True)
                     self.assertIsNone(early[0]['det'])
-                # Keep the first flag even if subsequent/retransmitted flags differ.
-                await self.fragment(2 | (0 if triggered else 8), 20, video[20:], port=6)
+                start = 0 if triggered else 20
+                await self.fragment(2, start, video[start:], port=6)
                 key = f'{self.BASE}:video:{self.EPOCH}'
                 self.assertEqual(await self.r.get(key), video)
                 meta = json.loads(await self.r.getdel(f'{key}:upload:ready'))
                 self.assertIs(meta['ext_triggered'], triggered)
                 self.assertEqual(await self.read_json(f'{self.BASE}:metadata:video'), {
                     **meta, 'reassembly_id': self.EPOCH, 'f_port': 6,
-                    'per_session': {'s0': 2}, 'fragments_received': 2,
+                    'per_session': {'s0': 1 if triggered else 2}, 'fragments_received': 2,
                 })
                 self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered'), b'1' if triggered else b'0')
                 self.assertFalse(await self.r.exists(f'{self.BASE}:ext_triggered:last'))
 
-    async def test_missing_first_fragment_cannot_publish_external_trigger(self):
-        await self.fragment(8, 200, self.jpeg[200:300])
+    async def test_missing_first_fragment_publishes_external_trigger_on_retry(self):
+        await self.fragment(0, 200, self.jpeg[200:300])
         self.assertIsNone(await self.r.get(f'{self.BASE}:ext_triggered'))
-        self.core._send_downlink.assert_awaited_once()
-        await self.fragment(1, len(self.jpeg), self.jpeg[:200])
-        self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered'), b'0')
+        self.assertEqual(self.early_metadata(), [])
+        self.core._send_downlink.assert_awaited_once_with(
+            'test', self.EUI, 4, self.EPOCH.to_bytes(5, 'little') + bytes(3))
+        obj = struct.pack('<HHHHBH', 1000, 2000, 3000, 4000, 7, 60000)
+        for _ in range(2):
+            await self.fragment(0x21, len(self.jpeg), b'\x01' + obj)
+        self.assertEqual(await self.r.get(f'{self.BASE}:ext_triggered'), b'1')
+        early = self.early_metadata()
+        self.assertEqual(len(early), 1)
+        self.assertIs(early[0]['ext_triggered'], True)
+        self.assertEqual(early[0]['det'][0]['class'], 7)
+        await self.fragment(2, 0, self.jpeg)
+        self.assertEqual(await self.r.get(f'{self.BASE}:image'), self.jpeg)
+        self.assertIs((await self.read_json(f'{self.BASE}:upload:ready'))['ext_triggered'], True)
 
     async def test_video_payload_and_metadata_are_unchanged(self):
         video = b'\x00\x00\x00\x18ftypmp42' + bytes(range(128))

@@ -76,10 +76,10 @@ class ImageReassembler:
         self.FLAG_FIRST_FRAG = 0x01
         self.FLAG_LAST_FRAG  = 0x02
         self.FLAG_SYSV       = 0x04
-        self.FLAG_EXT_TRIGGERED = 0x08
         self.FLAG_MULTI_UP   = 0x10
         self.FLAG_OBJDET     = 0x20
         self.FLAG_ORIENTATION = 0x40
+        self.CAPTURE_FLAG_EXT_TRIGGERED = 0x01
 
         self.REASSEMBLY_TTL = 86400    # seconds an unfinished image's state and buffer are kept after its last fragment;
                                        # the camera may retry a stalled image until its next photo, up to ~18 h later
@@ -366,9 +366,14 @@ class ImageReassembler:
                 # bytes must never become JPEG bytes or detection objects.
                 print(f"[{dev_eui}] Invalid orientation values: roll={roll}, pitch={pitch}, heading={heading}")
         frag_data = raw[i:]
-        if flags & self.FLAG_OBJDET and (not first_frag or not frag_data or len(frag_data) % 11):
-            print(f"[{dev_eui}] Invalid detection fragment: expected whole 11-byte objects in a first fragment")
-            return
+        objdet = bool(flags & self.FLAG_OBJDET)
+        ext_triggered = False
+        if objdet:
+            if not first_frag or not frag_data or (len(frag_data) - 1) % 11:
+                print(f"[{dev_eui}] Invalid OBJDET fragment: expected capture flags and whole 11-byte objects in a first fragment")
+                return
+            ext_triggered = bool(frag_data[0] & self.CAPTURE_FLAG_EXT_TRIGGERED)
+            frag_data = frag_data[1:]
         unset_clock = epoch < self.UNSET_CLOCK_BEFORE
 
         prefix = f"PP:EdgeEye"
@@ -456,44 +461,40 @@ class ImageReassembler:
         existing = await r.get(state_key)
         state = json.loads(existing) if existing else {'received': 0, 'total_size': None, 'meta': []}
         state.setdefault('meta', [])
-        if first_frag or state['total_size'] is not None:
-            # The first accepted flag belongs to this capture. Retries and
-            # later fragments cannot change it, and 0x08 adds no header bytes.
-            state.setdefault('ext_triggered', bool(flags & self.FLAG_EXT_TRIGGERED))
-            await r.set(f"ImageToRtsp:{dev_eui}:ext_triggered", int(state['ext_triggered']), ex=86400)
         if sysv is not None:
             state['system_voltage'] = sysv
         if first_frag:
+            # Keep the first accepted capture flag across retries.
+            state.setdefault('ext_triggered', ext_triggered)
             state['total_size'] = offset
             if orientation is not None:
                 # Keep the first accepted measurement for this photo across retries.
                 state.setdefault('orientation', orientation)
                 await r.set(f"ImageToRtsp:{dev_eui}:orientation", json.dumps(state['orientation']), ex=86400)
+        if 'ext_triggered' in state:
+            await r.set(f"ImageToRtsp:{dev_eui}:ext_triggered", int(state['ext_triggered']), ex=86400)
 
-        # Detection fragment: handled only after the completed/active checks above so
-        # that a stale detection fragment cannot clobber the current image.
-        if (flags & self.FLAG_OBJDET) and frag_data:
+        # OBJDET is metadata even when an external trigger has no objects.
+        if objdet:
             det = []
-            obj_size = 11
-            obj_count = len(frag_data) // obj_size
-            for j in range(obj_count):
-                o = frag_data[j*obj_size:(j+1)*obj_size]
-                if len(o) == obj_size:
-                    det.append({
-                        'x':     int.from_bytes(o[0:2], 'little') / 65535.0,
-                        'y':     int.from_bytes(o[2:4], 'little') / 65535.0,
-                        'w':     int.from_bytes(o[4:6], 'little') / 65535.0,
-                        'h':     int.from_bytes(o[6:8], 'little') / 65535.0,
-                        'class': o[8],
-                        'score': int.from_bytes(o[9:11], 'little') / 65535.0,
-                    })
-            state['det'] = det
-            await r.set(f"ImageToRtsp:{dev_eui}:det", json.dumps(det), ex=86400)
+            for start in range(0, len(frag_data), 11):
+                obj = frag_data[start:start + 11]
+                det.append({
+                    'x':     int.from_bytes(obj[0:2], 'little') / 65535.0,
+                    'y':     int.from_bytes(obj[2:4], 'little') / 65535.0,
+                    'w':     int.from_bytes(obj[4:6], 'little') / 65535.0,
+                    'h':     int.from_bytes(obj[6:8], 'little') / 65535.0,
+                    'class': obj[8],
+                    'score': int.from_bytes(obj[9:11], 'little') / 65535.0,
+                })
+            if det:
+                state['det'] = det
+                await r.set(f"ImageToRtsp:{dev_eui}:det", json.dumps(det), ex=86400)
             if not is_video:
                 await r.set(f"ImageToRtsp:{dev_eui}:sense_time", sense_time, ex=86400)
             await r.set(f"ImageToRtsp:{dev_eui}:app_id", app_id, ex=86400)
             await self._save_fragment_state(r, state_key, state, msg, app_id, sense_time)
-            print(f"[{dev_eui}:{sense_time}] Object detection: {obj_count} objects (Epoch: 0x{epoch:08X})")
+            print(f"[{dev_eui}:{sense_time}] OBJDET: {len(det)} objects (Epoch: 0x{epoch:08X})")
             return
 
         # Removed: if len(frag_data) == 0 and not first_frag: return
