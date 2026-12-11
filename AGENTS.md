@@ -44,6 +44,8 @@ Set MQTT, profiles and uploads through `/settings`. Use the SSH tunnel or the au
 
 ## Protocol
 
+When a packet format changes, tell the user that the User Manual needs to be updated to reflect the change.
+
 ### Uplink — Image Fragment (FPORT 1)
 
 Header (9/11 bytes, plus 6 when ORIENTATION is present), followed by object detection or JPEG data:
