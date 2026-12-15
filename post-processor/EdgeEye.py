@@ -163,7 +163,7 @@ class ImageReassembler:
             if self.sessions is not None:
                 topics.extend(self.sessions.gateway_topics)
             for topic in topics:
-                result, mid = client.subscribe(topic)
+                result, mid = client.subscribe(topic, qos=2)
                 if result == mqtt.MQTT_ERR_SUCCESS:
                     self.pending_subscriptions.add(mid)
                 else:
@@ -273,56 +273,73 @@ class ImageReassembler:
 
         async with self.device_locks[dev_eui]:
             try:
-                r = redis.Redis(connection_pool=self.pool)
-                if msg['f_port'] == 2:
-                    category, sub = self._handle_fail_report(dev_eui, msg['raw'])
-                    if category == 2 and sub != 2 and self.sessions is not None:
-                        # The device gave up sending; its virtual sessions are no longer needed.
-                        # Not on Busy (sub-code 2): a new photo could not start, but the image
-                        # in progress keeps sending on its sessions.
-                        await self.sessions.release(r, dev_eui)
-                elif msg['f_port'] in (1, 6):
-                    await self._handle_image_fragment(r, msg)
-                await r.aclose()
+                async with redis.Redis(connection_pool=self.pool) as r:
+                    if msg['f_port'] == 2:
+                        report = self._handle_fail_report(dev_eui, msg['raw'])
+                        if report is None:
+                            return
+
+                        failure = report['failure']
+                        try:
+                            if self.sessions is not None and failure['category'] == 2 and failure['sub_code'] != 2:
+                                # Busy leaves the current transfer and its virtual sessions active.
+                                await self.sessions.release(r, dev_eui)
+                        finally:
+                            app_id = msg['app_id']
+                            if app_id is None and msg.get('session_index', 0) > 0:
+                                parent_app = await r.get(f"PP:EdgeEye:parent_app:{dev_eui}")
+                                if parent_app:
+                                    app_id = parent_app.decode() if isinstance(parent_app, bytes) else parent_app
+                            event = {'app_id': app_id, 'data': report}
+                            await r.publish(f"EdgeEye:updated:{dev_eui}", f"failure:{json.dumps(event)}")
+                    elif msg['f_port'] in (1, 6):
+                        await self._handle_image_fragment(r, msg)
             except Exception:
                 traceback.print_exc()
 
     def _handle_fail_report(self, dev_eui, raw):
         if len(raw) != 4:
             print(f"[{dev_eui}] Invalid failure report: expected 4 bytes, got {len(raw)}")
-            return None, None
+            return None
 
         categories = {
             0: "Boot",
-            1: "Snap",
+            1: "Capture",
             2: "Send",
             3: "External trigger",
         }
-        snap_sub = {0: "Memory", 1: "Filesystem", 2: "Encoding"}
-        send_sub = {0: "Memory", 1: "Filesystem", 2: "Busy", 3: "User interrupt"}
+        capture_errors = {
+            0x21: "Camera initialization or frame acquisition",
+            0x22: "AI model or inference",
+            0x23: "JPEG or video encoding",
+            0x24: "JPEG or MP4 output",
+            0x25: "Capture memory read/write",
+            0x26: "Recording timeout",
+            0x27: "Capture buffer allocation or recording initialization",
+        }
+        boot_sub = {0x02: "Boot SRAM self-test", 0x03: "Snap timeout"}
+        capture_sub = {0: "Memory", 1: "Filesystem", 2: "Encoding", **capture_errors}
+        send_sub = {
+            **capture_errors,  # Older devices used Category 2 for HaLow capture errors.
+            0: "Memory", 1: "Filesystem", 2: "Busy", 3: "USB interrupt",
+            4: "External trigger interrupt", 0x30: "HaLow configuration",
+            0x31: "HaLow network readiness", 0x33: "HaLow HTTP upload",
+            0x34: "HaLow local processing", 0xFF: "HaLow completion timeout",
+        }
 
         cat = raw[0]
         sub = raw[1]
         sysv = int.from_bytes(raw[2:4], 'little') / 1000.0
 
         cat_name = categories.get(cat, f"Unknown({cat})")
+        sub_codes = {0: boot_sub, 1: capture_sub, 2: send_sub}
+        description = sub_codes.get(cat, {}).get(sub, "Unknown failure code")
 
-        sub_name = ""
-        if cat == 1:
-            sub_name = snap_sub.get(sub, f"Unknown({sub})")
-        elif cat == 2:
-            sub_name = send_sub.get(sub, f"Unknown({sub})")
-        elif sub is not None:
-            sub_name = f"Sub={sub}"
-
-        parts = [f"[{dev_eui}] Device Error: {cat_name} [category={cat}, sub={sub}]"]
-        if sub_name:
-            parts.append(f"({sub_name})")
-        if sysv is not None:
-            parts.append(f"| {sysv:.3f}V")
-
-        print(" ".join(parts))
-        return cat, sub
+        print(f"[{dev_eui}] Device Error: {cat_name} [category={cat}, sub={sub}] ({description}) | {sysv:.3f}V")
+        return {
+            'failure': {'category': cat, 'sub_code': sub, 'description': description},
+            'system_voltage': sysv,
+        }
 
     async def _handle_image_fragment(self, r, msg):
         dev_eui = msg['dev_eui']

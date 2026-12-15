@@ -8,7 +8,7 @@ This project is a reference bridge for integrating [EdgeEye](https://www.coxlab.
 - **Chirpstack v4 Support**: Connects to Chirpstack MQTT and filters traffic by Device Profile ID.
 - **Image Reassembly**: Reconstructs fragmented data into complete JPEG images.
 - **MJPEG Streaming**: Provides real-time visual progress and the latest completed images via HTTP.
-- **Automatic Upload**: Optionally POSTs reassembled images to a remote HTTP endpoint.
+- **Automatic Upload**: Optionally POSTs completed media and device failure reports to an HTTP endpoint.
 
 ## Failure Reports (FPORT 2)
 
@@ -17,14 +17,18 @@ voltage (2B little-endian mV). Invalid lengths are logged and ignored.
 
 | Category | Sub-codes decoded by the reassembler |
 |---|---|
-| `0` Boot | Raw sub-code is logged |
-| `1` Snap | `0` Memory, `1` Filesystem, `2` Encoding |
-| `2` Send | `0` Memory, `1` Filesystem, `2` Busy, `3` User interrupt |
+| `0x00` Boot | `0x02` SRAM self-test, `0x03` Snap timeout |
+| `0x01` Capture | `0x00` Memory, `0x21`–`0x27` detailed Snap/Video capture errors on LoRaWAN and HaLow |
+| `0x02` Send | `0x02` Busy, `0x03` USB interrupt, `0x04` external trigger, `0x30`/ `0x31`/ `0x33`/ `0x34` HaLow setup, network, HTTP and local processing errors, `0xFF` HaLow completion timeout |
 | `3` External trigger | Retake triggered by an external contact signal; raw sub-code is logged |
 
-Logs include numeric codes and voltage; unknown codes remain visible.
+Logs include numeric codes and voltage. Older capture and send codes are also decoded. Unknown codes remain visible.
 Send failures release virtual sessions except for Busy (`2`), which keeps
 the current transfer's sessions. Invalid reports do not release sessions.
+
+The reassembler requests MQTT QoS 2 for the application uplink and any configured
+gateway topics. The delivery QoS is the lower of the published QoS and the broker's
+granted subscription QoS.
 
 ## Prerequisites
 
@@ -237,6 +241,31 @@ MP4 uploads use the same endpoint, `deviceId`, `_timestamp`, and `data` fields, 
 - **2** (default): Object detections or an external trigger cause one early JSON POST. If both are present, that POST includes both. The completed media request includes them again.
 - **3**: The same early JSON POST is sent. The completed media request omits `det` and `ext_triggered: true`.
 
+#### Failure report uploads
+
+Every valid FPort 2 MQTT receipt, including Busy and unknown codes, triggers one
+JSON POST when the app has an effective upload URL. Failure reports use the same
+app-specific URL, headers, and TLS settings as media uploads, independently of
+`DET_UPLOAD_MODE`. Repeated receipts each trigger a POST. HTTP errors and network
+failures are logged to stderr without a retry.
+
+```json
+{
+  "deviceId": "0123456789abcdef",
+  "data": {
+    "failure": {
+      "category": 1,
+      "sub_code": 35,
+      "description": "JPEG or video encoding"
+    },
+    "system_voltage": 12.0
+  }
+}
+```
+
+The two codes are JSON numbers, and `system_voltage` is in volts. For an unknown
+code, the original numbers are sent with `"Unknown failure code"` as the description.
+
 ## Validation
 
 Build and run regression checks inside Docker; no host npm/pip installation is needed:
@@ -263,6 +292,10 @@ docker run --rm --network edgeeye-orientation-test \
   -e REDIS_URL=redis://edgeeye-orientation-test-redis \
   --mount type=bind,source="$PWD/tests",target=/root/tests,readonly \
   --entrypoint node edgeeye_mjpeg_streamer /root/tests/test_video_detection_upload.mjs
+docker run --rm --network edgeeye-orientation-test \
+  -e REDIS_URL=redis://edgeeye-orientation-test-redis \
+  --mount type=bind,source="$PWD/tests",target=/root/tests,readonly \
+  --entrypoint node edgeeye_mjpeg_streamer /root/tests/test_failure_upload.mjs
 docker rm -f edgeeye-orientation-test-redis
 docker network rm edgeeye-orientation-test
 ```

@@ -148,6 +148,12 @@ await globalSub.pSubscribe('EdgeEye:updated:*', async (message, channel) => {
         } catch (error) {
             console.error(`[${device}] Early metadata upload failed: ${error.message}`);
         }
+    } else if (message.startsWith('failure:')) {
+        try {
+            await postFailureReport(device, JSON.parse(message.slice('failure:'.length)));
+        } catch (error) {
+            console.error(`[${device}] Failure report upload failed: ${error.message}`);
+        }
     } else if (/^video:\d+$/.test(message)) {
         doUploadVideo(device, message.slice(6)).catch(e =>
             console.error(`[${device}] Video handling failed: ${e.message}`));
@@ -302,6 +308,20 @@ async function fetchUpload(device, kind, url, options, tlsVerify) {
         console.error(`[${device}] ${kind} upload fetch failed: ${JSON.stringify(details)}`);
         return null;
     }
+}
+
+async function postFailureReport(device, report) {
+    const { url, headers, tlsVerify } = await getUploadConfig(report.app_id);
+    if (!url) return;
+
+    const requestHeaders = uploadRequestHeaders(headers);
+    requestHeaders.set('Content-Type', 'application/json');
+    const body = JSON.stringify({ deviceId: device, data: report.data });
+    const resp = await fetchUpload(device, 'Failure report', url,
+        { method: 'POST', headers: requestHeaders, body }, tlsVerify);
+    if (!resp) return;
+    if (!resp.ok) console.error(`[${device}] Failure report upload failed (${resp.status})`);
+    await resp.body?.cancel().catch(() => {});
 }
 
 async function postCaptureMetadata(device, meta) {
@@ -736,8 +756,8 @@ async function handleStream(res) {
 
     await send();
 
-    await subscriber.pSubscribe('EdgeEye:updated:*', async () => {
-        await send();
+    await subscriber.pSubscribe('EdgeEye:updated:*', async message => {
+        if (!message.startsWith('failure:')) await send();
     });
 
     const heartbeat = setInterval(() => {
