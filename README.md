@@ -10,6 +10,27 @@ This project is a reference bridge for integrating [EdgeEye](https://www.coxlab.
 - **MJPEG Streaming**: Provides real-time visual progress and the latest completed images via HTTP.
 - **Automatic Upload**: Optionally POSTs completed media and device failure reports to an HTTP endpoint.
 
+## HaLow batch approval (FPort 7)
+
+The Reassembler accepts batch queue status and results from ChirpStack
+application uplinks for configured EdgeEye profiles. A nonempty queue report
+can receive a confirmed batch grant through the device's Class A receive
+windows. Reported pending bytes set the order, followed by the optional
+ChirpStack device tag `batch_priority` (default 0) and oldest queued capture.
+A device needs a fresh status after each grant.
+
+The worker stores a single active grant for the server in
+`batch-approval.sqlite3` in the existing settings-data volume. A matching
+application, device and grant ID can release the slot after VS power-off.
+Absent a result, the worker waits for the power-off deadline plus five seconds.
+The device uploads queued media directly to its own HaLow endpoint.
+
+The 16-byte status and 25-byte result use the queue fields and result suffix
+in the [protocol table](AGENTS.md#halow-batch-control-fport-7). The 17-byte
+grant expires for delivery 15 seconds after issuance. A 300-second Batch
+upload wake fits inside its 320-second lease. The MCU and Duo must support
+the same lease duration as the Reassembler.
+
 ## Failure Reports (FPORT 2)
 
 Reports contain exactly 4 bytes: category (1B), sub-code (1B), and system

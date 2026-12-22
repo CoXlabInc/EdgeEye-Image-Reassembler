@@ -8,9 +8,11 @@ import threading
 import traceback
 import argparse
 import random
+import re
 import signal
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import urlparse
 
 import redis.asyncio as redis
@@ -18,6 +20,7 @@ import paho.mqtt.client as mqtt
 from PIL import Image, ImageFile
 
 from session_manager import SessionManager
+from batch_approval import PORT as BATCH_PORT, BatchApproval
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -62,6 +65,8 @@ class ImageReassembler:
         self.redis_url = redis_url
         # Device profile ID -> virtual sessions per image for its cameras (0 = single session)
         self.profile_sessions = profile_sessions
+        settings_dir = Path(os.environ.get("EDGEEYE_SETTINGS_DIR", "/var/lib/edgeeye"))
+        self.batch = BatchApproval(settings_dir / "batch-approval.sqlite3", profile_sessions)
         # Multi-session uplink (virtual sessions decoded from gateway traffic); None = disabled
         self.sessions = session_manager
         
@@ -205,7 +210,13 @@ class ImageReassembler:
             dev_eui = device_info.get('devEui')
             f_port = data.get('fPort')
             raw_b64 = data.get('data')
-            
+
+            if f_port == BATCH_PORT:
+                if not msg.retain and raw_b64:
+                    asyncio.run_coroutine_threadsafe(
+                        self._process_batch_event(msg.topic, data, profile_id), self.event_loop)
+                return
+
             if not raw_b64:
                 return
 
@@ -222,6 +233,32 @@ class ImageReassembler:
             
         except Exception as e:
             print(f"Error handling MQTT message: {e}")
+
+    async def _process_batch_event(self, topic, data, profile_id):
+        try:
+            device_info = data["deviceInfo"]
+            app_id, dev_eui = device_info["applicationId"], device_info["devEui"]
+            if (not re.fullmatch(r"[0-9a-fA-F-]{36}", app_id) or
+                    not re.fullmatch(r"[0-9a-fA-F]{16}", dev_eui) or
+                    topic != f"application/{app_id}/device/{dev_eui}/event/up"):
+                return
+            try:
+                priority = int(device_info.get("tags", {}).get("batch_priority", 0))
+            except (TypeError, ValueError):
+                priority = 0
+            priority = min(max(priority, -1000), 1000)
+            grant = await asyncio.to_thread(
+                self.batch.process, app_id, dev_eui.lower(), profile_id,
+                data.get("deduplicationId"), data.get("time"), data.get("fCnt"),
+                priority, base64.b64decode(data["data"], validate=True), time.time(),
+            )
+            if grant:
+                await self._send_downlink(app_id, dev_eui, BATCH_PORT, grant.payload,
+                                          expires=datetime.fromtimestamp(grant.delivery_deadline, timezone.utc))
+        except (KeyError, ValueError, TypeError):
+            print("Ignoring invalid HaLow batch event")
+        except Exception:
+            traceback.print_exc()
 
     async def _process_gateway_uplink(self, phy):
         """A frame that may belong to a virtual session, straight from the gateway bridge."""
@@ -244,13 +281,15 @@ class ImageReassembler:
             'session_index': frame['index'],
         })
 
-    async def _send_downlink(self, app_id, dev_eui, f_port, payload, confirmed=True):
+    async def _send_downlink(self, app_id, dev_eui, f_port, payload, confirmed=True, expires=None):
         topic = f"application/{app_id}/device/{dev_eui}/command/down"
 
         # Calculate expiry time (60-70 seconds from now) with random offset (0-10s) including milliseconds
-        from datetime import timedelta
-        random_offset = random.uniform(0, 10)
-        expires_at = (datetime.now(timezone.utc) + timedelta(seconds=60 + random_offset)).isoformat()
+        if expires is None:
+            expires = datetime.now(timezone.utc) + timedelta(seconds=60 + random.uniform(0, 10))
+        elif expires <= datetime.now(timezone.utc):
+            return
+        expires_at = expires.isoformat()
 
         downlink = {
             "devEui": dev_eui,
@@ -259,7 +298,13 @@ class ImageReassembler:
             "data": base64.b64encode(payload).decode('utf-8'),
             "expiresAt": expires_at
         }
-        self.mqtt_client.publish(topic, json.dumps(downlink))
+        if f_port == BATCH_PORT:
+            published = self.mqtt_client.publish(topic, json.dumps(downlink), qos=1)
+            if published.rc != mqtt.MQTT_ERR_SUCCESS:
+                print(f"[{dev_eui}] Batch grant MQTT publish failed: {published.rc}")
+                return
+        else:
+            self.mqtt_client.publish(topic, json.dumps(downlink))
         shown = payload.hex() if f_port != 5 else f"{payload[:5].hex()}... ({len(payload)} bytes, session keys not logged)"
         print(f"[{dev_eui}] Downlink sent (FPort {f_port}, Expires: {expires_at}): {shown}")
     async def _process_uplink(self, msg):

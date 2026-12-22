@@ -110,6 +110,20 @@ Categories: `FAIL_BOOT=0`, `FAIL_SNAP=1`, `FAIL_SEND=2`, `FAIL_EXT_TRIGGER=3`.
 
 Adds up to 2 extra LoRaWAN sessions: Reassembly ID (5B) + Session0 DevAddr/NwkSKey/AppSKey (36B) + optional Session1 (36B).
 
+### HaLow Batch Control (FPort 7)
+
+All fields are unsigned little-endian. The 16-byte common uplink contains
+type (1B), flags (1B), pending capture count (2B), pending media bytes (8B),
+and oldest capture age seconds (4B). Flags bit 0 indicates a validated queue.
+All other flag bits are zero. Empty and unknown queues have zero count, bytes
+and age. A populated queue with unknown age uses `0xFFFFFFFF`.
+
+Type 1 is queue status. Type 2 appends the grant ID (8B) and result (1B),
+for 25 bytes total. Results are 0 complete, 1 expired, 2 association failure,
+3 HTTP failure, 4 local failure and 5 interrupted. The confirmed 17-byte
+grant downlink uses type 3, grant ID (8B), UTC approval seconds (4B), and
+UTC VS power-off deadline seconds (4B).
+
 ### Port summary
 
 | Port | Direction | Name |
@@ -122,7 +136,8 @@ Adds up to 2 extra LoRaWAN sessions: Reassembly ID (5B) + Session0 DevAddr/NwkSK
 | 4 | Down | Fragment retransmission request |
 | 5 | Down | Add secondary sessions |
 | 6 | Up | MP4 fragment |
-| 67 | Down | FUOTA firmware update |
+| 7 | Up | HaLow queue status and batch result |
+| 7 | Down | HaLow batch grant |
 
 ## EdgeEye.py key behavior
 
