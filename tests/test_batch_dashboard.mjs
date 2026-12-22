@@ -33,7 +33,8 @@ try {
     await until(() => stdout.includes(`started on port ${port}`), 'streamer failed to start');
 
     const empty = await (await fetch(base + '/')).text();
-    assert.match(empty, /<h2>Batch Upload Status<\/h2>/);
+    assert.match(empty, /<h2>LoRaWAN Image Reassembly Status<\/h2>/);
+    assert.match(empty, /<h2>HaLow Image Batch Upload Status<\/h2>/);
     assert.match(empty, /No batch uploads/);
 
     const now = Math.floor(Date.now() / 1000);
@@ -51,7 +52,7 @@ try {
     ];
     await client.set('EdgeEye:batch:status', JSON.stringify({ devices }));
     const rendered = await (await fetch(base + '/')).text();
-    assert.match(rendered, /Batch Upload Status/);
+    assert.match(rendered, /HaLow Image Batch Upload Status/);
     assert.match(rendered, /0011223344556677/);
     assert.match(rendered, /1,024/);
     assert.match(rendered, /2,048/);

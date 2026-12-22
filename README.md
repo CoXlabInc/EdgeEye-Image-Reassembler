@@ -38,8 +38,8 @@ upload wake fits inside its 320-second lease. The MCU and Duo must support
 the same lease duration as the Reassembler.
 
 The Reassembler publishes the current batch queue and grant status in Redis
-for the dashboard's **Batch Upload Status** table. The table shows recent queue
-reports and the current or recent grant device, with `Waiting`, `Uploading`,
+for the dashboard's **HaLow Image Batch Upload Status** table. The table shows
+recent queue reports and the current or recent grant device, with `Waiting`, `Uploading`,
 `Completed` and `Expired` states. Queue reports expire after 20 minutes; a
 grant without a matching result expires at the power-off deadline plus five
 seconds.
@@ -149,9 +149,9 @@ Use the eye icon next to a header's **Value** to show or hide it.
 | `GET /{devEui}/last` | Last completed image streaming / snapshot |
 | `GET /{devEui}/metadata` | JSON metadata for the current transfer and the last completed Snap and Video |
 
-**Device Dashboard:**
+**LoRaWAN Image Reassembly Status:**
 
-The root endpoint (`/`) lists devices with image or video activity. **Live** or **Last** opens the MJPEG viewer. **Metadata** opens a JSON dialog with the current transfer, last Snap and last Video records. Available fields include capture time, application ID, voltage, external-trigger status, detections, orientation, and transfer statistics. Legacy captures show the fields still available in Redis.
+The first table lists devices with image or video activity. **Live** or **Last** opens the MJPEG viewer. **Metadata** opens a JSON dialog with the current transfer, last Snap and last Video records. Available fields include capture time, application ID, voltage, external-trigger status, detections, orientation, and transfer statistics. Legacy captures show the fields still available in Redis.
 
 | Column | Description |
 |---|---|
@@ -160,7 +160,7 @@ The root endpoint (`/`) lists devices with image or video activity. **Live** or 
 | Reassembly | Reassembly progress for the current transfer |
 | View | Available image viewers and the metadata dialog |
 
-**Batch Upload Status:**
+**HaLow Image Batch Upload Status:**
 
 The second table shows devices with recent HaLow batch queue reports and the
 current or recent grant. Rows are ordered with the active upload first,

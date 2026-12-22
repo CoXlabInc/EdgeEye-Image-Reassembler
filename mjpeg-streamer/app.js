@@ -690,13 +690,14 @@ a:hover{text-decoration:underline}
 </style></head><body>
 <h1>EdgeEye Image Reassembler</h1>
 ${showSettings ? '<nav><a href="/settings">Settings</a></nav>' : ''}
+<h2>LoRaWAN Image Reassembly Status</h2>
 <div class="table-scroll"><table id="devices"><thead><tr><th>DevEUI</th><th>Last Activity</th><th>Reassembly</th><th>View</th></tr></thead><tbody>`;
 
     html += buildRows(rows, esc);
 
     html += `</tbody></table></div>
 
-<h2>Batch Upload Status</h2>
+<h2>HaLow Image Batch Upload Status</h2>
 <div class="table-scroll"><table id="batch"><thead><tr><th>DevEUI</th><th>Pending count</th><th>Pending bytes</th><th>Oldest</th><th>Priority</th><th>Status</th><th>Grant expires</th></tr></thead><tbody>`;
     html += buildBatchRows(batchRows, esc);
     html += `</tbody></table></div>
