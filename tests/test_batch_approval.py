@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 import os
 import pathlib
 import struct
@@ -45,6 +46,10 @@ class BatchApprovalTests(unittest.IsolatedAsyncioTestCase):
 
     async def report(self, device, fcnt, size, elapsed, count=1):
         return await self.emit(device, fcnt, batch.SUMMARY.pack(1, 1, count, size, 5), elapsed)
+
+    async def queue_weight(self, device, app="app"):
+        raw = await self.redis.hget(batch.QUEUE_KEY, f"{app}:{device}")
+        return json.loads(raw)["weight"]
 
     async def test_matching_finish_unlocks_and_old_retries_do_not(self):
         grant = await self.report(self.device_a, 1, 1024, 0)
@@ -143,6 +148,39 @@ class BatchApprovalTests(unittest.IsolatedAsyncioTestCase):
         lease = await self.redis.get(batch.LEASE_KEY)
         self.assertNotIn(b"completed", lease)
         self.assertNotIn(b"result", lease)
+        self.assertEqual(1, await self.queue_weight(self.device_a))
+
+    async def test_implicit_return_weight_yields_to_other_device(self):
+        self.assertIsNotNone(await self.report(self.device_a, 1, 1024, 0))
+        self.assertIsNone(await self.report(self.device_b, 1, 2048, 1))
+        self.assertIsNone(await self.report(self.device_a, 2, 4096, 60))
+        self.assertEqual(1, await self.queue_weight(self.device_a))
+        self.assertIn(b"completed", await self.redis.get(batch.LEASE_KEY))
+        grant = await self.report(self.device_b, 2, 2048, 61)
+        self.assertIsNotNone(grant)
+        self.assertEqual(1, await self.queue_weight(self.device_a))
+        self.assertEqual(0, await self.queue_weight(self.device_b))
+
+    async def test_result_resets_weight(self):
+        self.assertIsNotNone(await self.report(self.device_a, 1, 1024, 0))
+        second = await self.report(self.device_a, 2, 2048, 60)
+        self.assertIsNotNone(second)
+        self.assertEqual(1, await self.queue_weight(self.device_a))
+        result = batch.SUMMARY.pack(2, 1, 0, 0, 0) + batch.RESULT.pack(second.grant_id, 0)
+        self.assertIsNone(await self.emit(self.device_a, 3, result, 61))
+        self.assertEqual(0, await self.queue_weight(self.device_a))
+
+    async def test_batch_priority_precedes_pending_bytes(self):
+        first = await self.report(self.device_a, 1, 100, 0)
+        self.assertIsNotNone(first)
+        self.assertIsNone(await self.report(self.device_b, 1, 10000, 1))
+        third = "0044882255661199"
+        self.assertIsNone(await self.emit(third, 1, batch.SUMMARY.pack(1, 1, 1, 100, 1), 2, priority=10))
+        result = batch.SUMMARY.pack(2, 1, 0, 0, 0) + batch.RESULT.pack(first.grant_id, 0)
+        self.assertIsNone(await self.emit(self.device_a, 2, result, 3))
+        grant = await self.emit(third, 2, batch.SUMMARY.pack(1, 1, 1, 100, 2), 4, priority=10)
+        self.assertIsNotNone(grant)
+        self.assertIsNone(await self.report(self.device_b, 2, 10000, 5))
 
     async def test_same_device_empty_report_implicitly_completes_grant(self):
         first = await self.report(self.device_a, 1, 1024, 0)

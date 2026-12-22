@@ -15,19 +15,21 @@ This project is a reference bridge for integrating [EdgeEye](https://www.coxlab.
 The Reassembler accepts batch queue status and results from ChirpStack
 application uplinks for configured EdgeEye profiles. A nonempty queue report
 can receive a confirmed batch grant through the device's Class A receive
-windows. Reported pending bytes set the order, followed by the optional
-ChirpStack device tag `batch_priority` (default 0) and oldest queued capture.
-A device needs a fresh status after each grant.
+windows. The optional ChirpStack device tag `batch_priority` (default 0) sets
+the first order, followed by reported pending bytes, oldest queued capture,
+and application/device ID. A device needs a fresh status after each grant.
 
 The worker stores the active grant, queue reports and event deduplication in
 Redis using atomic Lua updates. A matching application, device and grant ID
 can release the slot after VS power-off. A fresh queue report from the device
-holding the active grant implicitly returns that grant so a new request can be
-processed. Absent a result or implicit return, the worker waits for the
-power-off deadline plus five seconds. The device uploads queued media directly
-to its own HaLow endpoint. Compose persists Redis with AOF in the `redis-data`
-volume so an active grant survives container restarts; an external Redis must
-provide equivalent persistence.
+holding the active grant implicitly returns that grant and increments that
+device's weight. Weight is reset by a matching result uplink. The next grant is
+chosen by lower weight, higher `batch_priority`, more pending bytes, older
+capture, then application and device ID. Absent a result or implicit return,
+the worker waits for the power-off deadline plus five seconds. The device
+uploads queued media directly to its own HaLow endpoint. Compose persists
+Redis with AOF in the `redis-data` volume so an active grant survives
+container restarts; an external Redis must provide equivalent persistence.
 
 The 16-byte status and 25-byte result use the queue fields and result suffix
 in the [protocol table](AGENTS.md#halow-batch-control-fport-7). The 17-byte

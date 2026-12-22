@@ -63,6 +63,7 @@ for i = 1, #entries, 2 do
         item.priority = tonumber(item.priority) or 0
         item.oldest = tonumber(item.oldest) or 0
         item.count = tonumber(item.count)
+        item.weight = tonumber(item.weight) or 0
         item.pending = item.pending or zero
         item.reported = item.reported or item.pending
         queue[field] = item
@@ -91,6 +92,7 @@ local item = {
     priority = priority,
     oldest = oldest,
     count = count,
+    weight = previous and previous.weight or 0,
 }
 queue[field] = item
 redis.call("HSET", KEYS[1], field, cjson.encode(item))
@@ -108,6 +110,8 @@ if lease and lease.app == app and lease.eui == eui
         and lease.expires and now < tonumber(lease.expires) + margin then
     lease.completed = now
     redis.call("SET", KEYS[2], cjson.encode(lease))
+    item.weight = (tonumber(item.weight) or 0) + 1
+    redis.call("HSET", KEYS[1], field, cjson.encode(item))
 end
 if pending == zero then
     return nil
@@ -124,11 +128,14 @@ for key, candidate in pairs(queue) do
         if best == nil then
             best_field, best = key, candidate
         else
+            local candidate_weight = tonumber(candidate.weight) or 0
+            local best_weight = tonumber(best.weight) or 0
             local best_pending = best.pending or zero
-            if candidate_pending > best_pending
-                    or (candidate_pending == best_pending and (candidate.priority > best.priority
-                    or (candidate.priority == best.priority and (candidate.oldest < best.oldest
-                    or (candidate.oldest == best.oldest and key < best_field))))) then
+            if candidate_weight < best_weight
+                    or (candidate_weight == best_weight and (candidate.priority > best.priority
+                    or (candidate.priority == best.priority and (candidate_pending > best_pending
+                    or (candidate_pending == best_pending and (candidate.oldest < best.oldest
+                    or (candidate.oldest == best.oldest and key < best_field))))))) then
                 best_field, best = key, candidate
             end
         end
@@ -194,6 +201,15 @@ if lease.result ~= nil then
 end
 if not lease.issued or event_at < tonumber(lease.issued) - margin then
     return nil
+end
+local field = app .. ":" .. eui
+local raw_item = redis.call("HGET", KEYS[1], field)
+if raw_item then
+    local item_ok, item = pcall(cjson.decode, raw_item)
+    if item_ok and type(item) == "table" then
+        item.weight = 0
+        redis.call("HSET", KEYS[1], field, cjson.encode(item))
+    end
 end
 lease.result = result
 lease.completed = event_at
@@ -328,6 +344,7 @@ class BatchApproval:
                     'pending_bytes': reported,
                     'oldest': item.get('oldest'),
                     'priority': item.get('priority') or 0,
+                    'weight': item.get('weight') or 0,
                     'received': received,
                     'grant_id': None,
                     'grant_issued': None,
@@ -361,6 +378,7 @@ class BatchApproval:
                     'pending_bytes': 0,
                     'oldest': None,
                     'priority': 0,
+                    'weight': 0,
                     'received': issued,
                     'grant_id': None,
                     'grant_issued': None,
@@ -391,8 +409,9 @@ class BatchApproval:
         rank = {STATUS_UPLOADING: 0, STATUS_WAITING: 1, STATUS_COMPLETED: 2, STATUS_EXPIRED: 3}
         rows.sort(key=lambda row: (
             rank.get(row['status'], 9),
-            -(row['pending_bytes'] or 0),
+            row['weight'] or 0,
             -(row['priority'] or 0),
+            -(row['pending_bytes'] or 0),
             row['oldest'] if row['oldest'] is not None else 0,
             row['dev_eui'] or '',
         ))
