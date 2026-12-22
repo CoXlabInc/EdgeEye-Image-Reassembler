@@ -2,6 +2,9 @@ services:
   redis:
     image: redis:alpine
     restart: always
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
+    volumes:
+      - redis-data:/data
     logging:
       driver: "local"
 
@@ -95,3 +98,4 @@ networks:
 
 volumes:
   settings-data:
+  redis-data:

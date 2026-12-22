@@ -605,8 +605,50 @@ async function gatherDeviceData() {
     return rows;
 }
 
+async function gatherBatchData() {
+    const raw = await redisClient.GET('EdgeEye:batch:status');
+    if (!raw) return [];
+    try {
+        const data = JSON.parse(raw);
+        return Array.isArray(data?.devices) ? data.devices : [];
+    } catch {
+        return [];
+    }
+}
+
+function formatBatchTimestamp(seconds) {
+    if (!Number.isFinite(seconds)) return '—';
+    return new Date(seconds * 1000).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
+}
+
+function buildBatchRows(rows, esc) {
+    if (rows.length === 0) {
+        return '<tr><td colspan="7" style="text-align:center;color:#999;padding:24px">No batch uploads</td></tr>';
+    }
+    const labels = { waiting: 'Waiting', uploading: 'Uploading', completed: 'Completed', expired: 'Expired' };
+    let html = '';
+    for (const r of rows) {
+        const count = Number.isFinite(r.pending_count) ? String(r.pending_count) : '<span class="muted">&mdash;</span>';
+        const bytes = Number.isFinite(r.pending_bytes) ? Number(r.pending_bytes).toLocaleString('en-US') : '<span class="muted">&mdash;</span>';
+        const oldest = formatBatchTimestamp(r.oldest);
+        const priority = Number.isFinite(r.priority) ? String(r.priority) : '<span class="muted">&mdash;</span>';
+        const status = typeof r.status === 'string' ? r.status : '';
+        const label = labels[status] || status || '—';
+        const expires = formatBatchTimestamp(r.grant_expires);
+        html += '<tr>\n<td class="eui">' + esc(r.dev_eui || '') + '</td>\n' +
+            '<td>' + count + '</td>\n' +
+            '<td>' + bytes + '</td>\n' +
+            '<td>' + (oldest === '—' ? '<span class="muted">&mdash;</span>' : esc(oldest)) + '</td>\n' +
+            '<td>' + priority + '</td>\n' +
+            '<td><span class="batch-status status-' + esc(status) + '">' + esc(label) + '</span></td>\n' +
+            '<td>' + (expires === '—' ? '<span class="muted">&mdash;</span>' : esc(expires)) + '</td>\n' +
+            '</tr>';
+    }
+    return html;
+}
+
 async function handleRoot(res, showSettings) {
-    const rows = await gatherDeviceData();
+    const [rows, batchRows] = await Promise.all([gatherDeviceData(), gatherBatchData()]);
 
     const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
@@ -616,6 +658,7 @@ async function handleRoot(res, showSettings) {
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:20px;background:#fafafa}
 h1{color:#333;font-weight:500}
+h2{color:#333;font-weight:500;font-size:1.1rem;margin:24px 0 10px}
 .table-scroll{overflow-x:auto}
 table{border-collapse:collapse;width:100%;max-width:1200px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.1);border-radius:4px}
 th,td{text-align:left;padding:10px 14px;border-bottom:1px solid #eee}
@@ -626,6 +669,11 @@ tr:hover{background:#f9f9f9}
 .progress-fill{background:#4caf50;height:14px;border-radius:4px}
 .check{color:#4caf50;font-weight:bold}
 .muted{color:#bbb}
+.batch-status{display:inline-block;padding:2px 7px;border-radius:10px;font-size:.85em;font-weight:600;background:#eee;color:#555}
+.status-uploading{background:#e3f2fd;color:#1565c0}
+.status-waiting{background:#fff8e1;color:#8d6e00}
+.status-completed{background:#e8f5e9;color:#2e7d32}
+.status-expired{background:#fdecea;color:#b71c1c}
 a{color:#1976d2;text-decoration:none;margin-right:8px}
 a:hover{text-decoration:underline}
 .actions{white-space:nowrap}
@@ -646,6 +694,11 @@ ${showSettings ? '<nav><a href="/settings">Settings</a></nav>' : ''}
 
     html += buildRows(rows, esc);
 
+    html += `</tbody></table></div>
+
+<h2>Batch Upload Status</h2>
+<div class="table-scroll"><table id="batch"><thead><tr><th>DevEUI</th><th>Pending count</th><th>Pending bytes</th><th>Oldest</th><th>Priority</th><th>Status</th><th>Grant expires</th></tr></thead><tbody>`;
+    html += buildBatchRows(batchRows, esc);
     html += `</tbody></table></div>
 
 <div id="popup" class="overlay" onclick="closePopup()">
@@ -698,6 +751,8 @@ es.onmessage=function(e){
   try{var d=JSON.parse(e.data);
   var tb=document.querySelector('#devices tbody');
   if(tb)tb.innerHTML=d.html;
+  var bt=document.querySelector('#batch tbody');
+  if(bt&&typeof d.batchHtml==='string')bt.innerHTML=d.batchHtml;
   }catch(x){}
 };
 es.onerror=function(){var t=setTimeout(function(){es.close()},3e4)};
@@ -746,9 +801,10 @@ async function handleStream(res) {
     const send = async () => {
         if (res.writableEnded) return;
         try {
-            const data = await gatherDeviceData();
+            const [data, batchRows] = await Promise.all([gatherDeviceData(), gatherBatchData()]);
             const html = buildRows(data, esc);
-            res.write('data: ' + JSON.stringify({ html }) + '\n\n');
+            const batchHtml = buildBatchRows(batchRows, esc);
+            res.write('data: ' + JSON.stringify({ html, batchHtml }) + '\n\n');
         } catch (e) {
             console.error('SSE send error:', e.message);
         }

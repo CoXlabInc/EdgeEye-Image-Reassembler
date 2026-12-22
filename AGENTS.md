@@ -35,6 +35,11 @@ Set MQTT, profiles and uploads through `/settings`. Use the SSH tunnel or the au
 | `ImageToRtsp:{devEui}:metadata:snap` / `:metadata:video` | Last completed capture metadata per media type, separate from upload consumption |
 | `ImageToRtsp:{devEui}:sense_time:video` | Latest video capture time for dashboard discovery |
 | `EdgeEye:updated:{devEui}` | Pub/Sub channel (`metadata:<JSON>` for early upload, `updated` for Snap progress/completion, `progress` for Video progress, `video:<id>` for completed MP4) |
+| `EdgeEye:batch:queue` | Hash of batch queue reports by `{app}:{devEui}` for dashboard and approval ordering |
+| `EdgeEye:batch:lease` | Current or recent batch grant JSON (`grant_id`, `issued`, `expires`, optional `result`) |
+| `EdgeEye:batch:seen:{app}:{devEui}:{event}` | Batch uplink deduplication key with 20-minute TTL |
+| `EdgeEye:batch:status` | Batch approval dashboard snapshot JSON (`{"devices":[...]}`) |
+| `EdgeEye:updated:batch` | Pub/Sub channel (`batch` when the batch status snapshot changes) |
 
 ## Ports
 

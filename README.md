@@ -19,17 +19,28 @@ windows. Reported pending bytes set the order, followed by the optional
 ChirpStack device tag `batch_priority` (default 0) and oldest queued capture.
 A device needs a fresh status after each grant.
 
-The worker stores a single active grant for the server in
-`batch-approval.sqlite3` in the existing settings-data volume. A matching
-application, device and grant ID can release the slot after VS power-off.
-Absent a result, the worker waits for the power-off deadline plus five seconds.
-The device uploads queued media directly to its own HaLow endpoint.
+The worker stores the active grant, queue reports and event deduplication in
+Redis using atomic Lua updates. A matching application, device and grant ID
+can release the slot after VS power-off. A fresh queue report from the device
+holding the active grant implicitly returns that grant so a new request can be
+processed. Absent a result or implicit return, the worker waits for the
+power-off deadline plus five seconds. The device uploads queued media directly
+to its own HaLow endpoint. Compose persists Redis with AOF in the `redis-data`
+volume so an active grant survives container restarts; an external Redis must
+provide equivalent persistence.
 
 The 16-byte status and 25-byte result use the queue fields and result suffix
 in the [protocol table](AGENTS.md#halow-batch-control-fport-7). The 17-byte
 grant expires for delivery 15 seconds after issuance. A 300-second Batch
 upload wake fits inside its 320-second lease. The MCU and Duo must support
 the same lease duration as the Reassembler.
+
+The Reassembler publishes the current batch queue and grant status in Redis
+for the dashboard's **Batch Upload Status** table. The table shows recent queue
+reports and the current or recent grant device, with `Waiting`, `Uploading`,
+`Completed` and `Expired` states. Queue reports expire after 20 minutes; a
+grant without a matching result expires at the power-off deadline plus five
+seconds.
 
 ## Failure Reports (FPORT 2)
 
@@ -146,6 +157,23 @@ The root endpoint (`/`) lists devices with image or video activity. **Live** or 
 | Last Activity | Most recent sensor timestamp |
 | Reassembly | Reassembly progress for the current transfer |
 | View | Available image viewers and the metadata dialog |
+
+**Batch Upload Status:**
+
+The second table shows devices with recent HaLow batch queue reports and the
+current or recent grant. Rows are ordered with the active upload first,
+followed by waiting devices in approval order. Completed and expired grants
+remain visible while their last queue report is recent.
+
+| Column | Description |
+|---|---|
+| DevEUI | 16-character hex device identifier |
+| Pending count | Pending capture count from the latest queue report |
+| Pending bytes | Pending media bytes from the latest queue report |
+| Oldest | Oldest pending capture time |
+| Priority | `batch_priority` device tag value |
+| Status | `Waiting`, `Uploading`, `Completed` or `Expired` |
+| Grant expires | Power-off deadline for the current or recent grant |
 
 **Query Parameters (device endpoints):**
 
@@ -307,6 +335,11 @@ docker run -d --name edgeeye-orientation-test-redis \
   --network edgeeye-orientation-test redis:alpine
 docker run --rm --network edgeeye-orientation-test \
   -e REDIS_URL=redis://edgeeye-orientation-test-redis \
+  --mount type=bind,source="$PWD",target=/workspace,readonly \
+  --entrypoint python3 edgeeye_reassembler \
+  -m unittest discover -s /workspace/tests -p 'test_batch_approval.py'
+docker run --rm --network edgeeye-orientation-test \
+  -e REDIS_URL=redis://edgeeye-orientation-test-redis \
   --mount type=bind,source="$PWD/tests",target=/root/tests,readonly \
   --entrypoint node edgeeye_mjpeg_streamer /root/tests/test_orientation_upload.mjs
 docker run --rm --network edgeeye-orientation-test \
@@ -317,6 +350,10 @@ docker run --rm --network edgeeye-orientation-test \
   -e REDIS_URL=redis://edgeeye-orientation-test-redis \
   --mount type=bind,source="$PWD/tests",target=/root/tests,readonly \
   --entrypoint node edgeeye_mjpeg_streamer /root/tests/test_failure_upload.mjs
+docker run --rm --network edgeeye-orientation-test \
+  -e REDIS_URL=redis://edgeeye-orientation-test-redis \
+  --mount type=bind,source="$PWD/tests",target=/root/tests,readonly \
+  --entrypoint node edgeeye_mjpeg_streamer /root/tests/test_batch_dashboard.mjs
 docker rm -f edgeeye-orientation-test-redis
 docker network rm edgeeye-orientation-test
 ```
@@ -325,6 +362,8 @@ Coverage includes optional voltage/orientation/detection combinations, byte offs
 first-fragment retries, missing/invalid metadata, legacy images, unchanged video,
 external-trigger flags on Snap/detection/video and across retakes/retries,
 and actual dashboard/SSE/HTTP uploads with zero/null angles and true/false flags.
+Batch approval tests cover queue/grant persistence, ordering, dashboard status
+transitions and legacy schema migration.
 
 ## License
 

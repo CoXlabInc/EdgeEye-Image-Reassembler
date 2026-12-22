@@ -12,7 +12,6 @@ import re
 import signal
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from urllib.parse import urlparse
 
 import redis.asyncio as redis
@@ -23,6 +22,9 @@ from session_manager import SessionManager
 from batch_approval import PORT as BATCH_PORT, BatchApproval
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
+BATCH_STATUS_KEY = "EdgeEye:batch:status"
+BATCH_STATUS_CHANNEL = "EdgeEye:updated:batch"
+BATCH_STATUS_INTERVAL = 5
 
 
 def report_worker(state):
@@ -65,8 +67,9 @@ class ImageReassembler:
         self.redis_url = redis_url
         # Device profile ID -> virtual sessions per image for its cameras (0 = single session)
         self.profile_sessions = profile_sessions
-        settings_dir = Path(os.environ.get("EDGEEYE_SETTINGS_DIR", "/var/lib/edgeeye"))
-        self.batch = BatchApproval(settings_dir / "batch-approval.sqlite3", profile_sessions)
+        self.batch = BatchApproval(profile_sessions)
+        self._last_batch_status = None
+        self._batch_status_lock = None
         # Multi-session uplink (virtual sessions decoded from gateway traffic); None = disabled
         self.sessions = session_manager
         
@@ -121,6 +124,9 @@ class ImageReassembler:
                 print(f"Asyncio event loop crashed: {e}")
                 traceback.print_exc()
         threading.Thread(target=run_loop, daemon=True).start()
+        if not self.worker_probe:
+            self._batch_status_lock = asyncio.Lock()
+            asyncio.run_coroutine_threadsafe(self._batch_status_loop(), self.event_loop)
 
         url_parsed = urlparse(self.mqtt_info['url'])
         host = url_parsed.hostname
@@ -247,18 +253,38 @@ class ImageReassembler:
             except (TypeError, ValueError):
                 priority = 0
             priority = min(max(priority, -1000), 1000)
-            grant = await asyncio.to_thread(
-                self.batch.process, app_id, dev_eui.lower(), profile_id,
-                data.get("deduplicationId"), data.get("time"), data.get("fCnt"),
-                priority, base64.b64decode(data["data"], validate=True), time.time(),
-            )
+            async with redis.Redis(connection_pool=self.pool) as r:
+                grant = await self.batch.process(
+                    r, app_id, dev_eui.lower(), profile_id,
+                    data.get("deduplicationId"), data.get("time"), data.get("fCnt"),
+                    priority, base64.b64decode(data["data"], validate=True), time.time(),
+                )
             if grant:
                 await self._send_downlink(app_id, dev_eui, BATCH_PORT, grant.payload,
                                           expires=datetime.fromtimestamp(grant.delivery_deadline, timezone.utc))
+            await self._publish_batch_status()
         except (KeyError, ValueError, TypeError):
             print("Ignoring invalid HaLow batch event")
         except Exception:
             traceback.print_exc()
+
+    async def _publish_batch_status(self):
+        async with self._batch_status_lock:
+            async with redis.Redis(connection_pool=self.pool) as r:
+                snapshot = await self.batch.snapshot(r, time.time())
+                payload = json.dumps({"devices": snapshot}, separators=(",", ":"))
+                await r.set(BATCH_STATUS_KEY, payload)
+                if payload != self._last_batch_status:
+                    await r.publish(BATCH_STATUS_CHANNEL, "batch")
+                    self._last_batch_status = payload
+
+    async def _batch_status_loop(self):
+        while True:
+            try:
+                await self._publish_batch_status()
+            except Exception:
+                traceback.print_exc()
+            await asyncio.sleep(BATCH_STATUS_INTERVAL)
 
     async def _process_gateway_uplink(self, phy):
         """A frame that may belong to a virtual session, straight from the gateway bridge."""
